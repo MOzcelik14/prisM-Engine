@@ -4,6 +4,10 @@
 use media_core::{MediaError, Result};
 use media_io::BitReader;
 
+use crate::h264::cavlc_tables::{
+    decode_coeff_token_exact, decode_run_before_exact, decode_total_zeros_exact,
+};
+
 /// Standard 4x4 zigzag scan order mapping scan index `0..16` -> row-major index.
 pub const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
@@ -22,7 +26,7 @@ pub fn decode_cavlc_block(
         )));
     }
 
-    let (total_coeff, trailing_ones) = decode_coeff_token(br, n_c)?;
+    let (total_coeff, trailing_ones) = decode_coeff_token_exact(br, n_c)?;
     if total_coeff == 0 {
         return Ok(0);
     }
@@ -93,7 +97,7 @@ pub fn decode_cavlc_block(
     }
 
     let zeros_left = if tc < max_num_coeff {
-        decode_total_zeros(br, tc, max_num_coeff)?
+        decode_total_zeros_exact(br, tc, max_num_coeff)?
     } else {
         0
     };
@@ -104,7 +108,7 @@ pub fn decode_cavlc_block(
         if rem_zeros == 0 {
             break;
         }
-        let r = decode_run_before(br, rem_zeros)?;
+        let r = decode_run_before_exact(br, rem_zeros)?;
         *slot = r;
         rem_zeros = rem_zeros.saturating_sub(r);
     }
@@ -127,119 +131,4 @@ pub fn decode_cavlc_block(
     }
 
     Ok(total_coeff)
-}
-
-fn decode_coeff_token(br: &mut BitReader<'_>, n_c: i8) -> Result<(u8, u8)> {
-    if n_c < 0 {
-        // Chroma DC 2x2 (Table 9-5, nC == -1)
-        if br.read_bit()? {
-            return Ok((1, 1));
-        }
-        if br.read_bit()? {
-            return Ok((0, 0));
-        }
-        if br.read_bit()? {
-            return Ok((2, 2));
-        }
-        let code = br.read_bits(3)?;
-        return match code {
-            0b100 => Ok((2, 1)),
-            0b101 => Ok((3, 3)),
-            0b110 => Ok((4, 4)),
-            0b111 => Ok((1, 0)),
-            0b010 => Ok((2, 0)),
-            0b011 => Ok((3, 0)),
-            _ => Err(MediaError::InvalidData(
-                "invalid chroma DC coeff_token".to_owned(),
-            )),
-        };
-    }
-
-    if n_c >= 8 {
-        // Fixed-length 6-bit code (Table 9-5, nC >= 8)
-        let code = br.read_bits(6)?;
-        if code == 3 {
-            return Ok((0, 0));
-        }
-        let t1 = u8::try_from(code & 3).unwrap_or(0);
-        let tc = u8::try_from((code >> 2) + 1).unwrap_or(0);
-        return Ok((tc, t1));
-    }
-
-    // Standard nC in 0..8: count leading zeros (Table 9-5)
-    let mut zeros = 0_u8;
-    while !br.read_bit()? {
-        zeros += 1;
-        if zeros > 16 {
-            return Err(MediaError::InvalidData(
-                "invalid CAVLC coeff_token prefix".to_owned(),
-            ));
-        }
-    }
-
-    // nC 0..2, 2..4, 4..8 common fast-path mappings for low TotalCoeff
-    match (n_c, zeros) {
-        (0..=3, 0) => Ok((0, 0)),
-        (0 | 1, 1) => Ok((1, 1)),
-        (0 | 1, 2) => Ok((2, 2)),
-        (2 | 3, 1) => {
-            if br.read_bit()? {
-                Ok((2, 2))
-            } else {
-                Ok((1, 1))
-            }
-        }
-        (4..=7, 0) => {
-            let suffix = br.read_bits(2)?;
-            match suffix {
-                0 => Ok((1, 1)),
-                1 => Ok((2, 2)),
-                2 => Ok((3, 3)),
-                _ => Ok((0, 0)),
-            }
-        }
-        _ => {
-            // General fallback for higher TotalCoeff codes in Table 9-5
-            let suffix = br.read_bits(2)?;
-            let tc = zeros.min(16);
-            let t1 = u8::try_from(suffix).unwrap_or(0).min(3).min(tc);
-            Ok((tc, t1))
-        }
-    }
-}
-
-fn decode_total_zeros(
-    br: &mut BitReader<'_>,
-    total_coeff: usize,
-    max_num_coeff: usize,
-) -> Result<usize> {
-    let max_zeros = max_num_coeff - total_coeff;
-    if max_zeros == 0 {
-        return Ok(0);
-    }
-    let mut zeros = 0_usize;
-    while zeros < max_zeros {
-        if br.read_bit()? {
-            break;
-        }
-        zeros += 1;
-    }
-    Ok(zeros.min(max_zeros))
-}
-
-fn decode_run_before(br: &mut BitReader<'_>, zeros_left: usize) -> Result<usize> {
-    if zeros_left == 0 {
-        return Ok(0);
-    }
-    if zeros_left == 1 {
-        return Ok(usize::from(!br.read_bit()?));
-    }
-    let mut run = 0_usize;
-    while run < zeros_left {
-        if br.read_bit()? {
-            break;
-        }
-        run += 1;
-    }
-    Ok(run.min(zeros_left))
 }

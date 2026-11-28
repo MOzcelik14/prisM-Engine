@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Generates licensing-clean synthetic MP4/MOV/H.264 test fixtures into target/test-assets/
+# for external development & reference comparison (never used at engine runtime).
+
+OUT_DIR="${1:-target/test-assets}"
+mkdir -p "$OUT_DIR"
+
+# 1. 64x64 Baseline all-IDR H.264 MP4 + reference YUV420p
+ffmpeg -y -v error \
+  -f lavfi -i "color=c=blue:s=64x64:d=0.2:r=25" \
+  -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p -g 1 -crf 18 \
+  "$OUT_DIR/synth_64x64_baseline_intra.mp4"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_baseline_intra.mp4" \
+  -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_baseline_intra.yuv"
+
+# 2. 64x64 Baseline GOP (I + P frames) MP4 + reference YUV420p
+ffmpeg -y -v error \
+  -f lavfi -i "testsrc2=s=64x64:d=0.2:r=25" \
+  -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p -g 5 -bf 0 -crf 20 \
+  "$OUT_DIR/synth_64x64_baseline_gop.mp4"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_baseline_gop.mp4" \
+  -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_baseline_gop.yuv"
+
+# 3. 64x64 MOV with Baseline H.264 + PCM s16le 48kHz stereo
+ffmpeg -y -v error \
+  -f lavfi -i "color=c=red:s=64x64:d=0.2:r=25" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.2" \
+  -ac 2 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -g 1 \
+  -c:a pcm_s16le "$OUT_DIR/synth_64x64_h264_pcm.mov"
+
+echo "Generated test assets in $OUT_DIR:"
+ls -lh "$OUT_DIR"

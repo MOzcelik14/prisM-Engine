@@ -2,6 +2,7 @@
 
 pub mod cabac;
 pub mod cavlc;
+pub mod cavlc_tables;
 pub mod deblock;
 pub mod decoder;
 pub mod dpb;
