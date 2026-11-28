@@ -41,4 +41,10 @@ fn invalid_dimensions_and_plane_bounds_rejected() {
 
     let bad_stride = Plane::new(vec![0_u8; 100], 4, 8, 4).unwrap_err();
     assert!(matches!(bad_stride, MediaError::InvalidData(_)));
+
+    let frame = VideoFrame::allocate(16, 16, PixelFormat::Rgba8, info).unwrap();
+    let mut planes = frame.buffer.into_planes();
+    assert_eq!(planes.len(), 1);
+    let raw = planes.pop().unwrap().into_vec();
+    assert_eq!(raw.len(), 16 * 16 * 4);
 }

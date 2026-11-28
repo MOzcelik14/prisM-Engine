@@ -81,6 +81,11 @@ impl Plane {
         let start = y * self.stride;
         Some(&self.data[start..start + self.row_bytes])
     }
+
+    /// Consumes the `Plane` and returns its backing `Vec<u8>` buffer for pooling/reuse.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.data
+    }
 }
 
 /// Collection of image planes backing a [`VideoFrame`].
@@ -93,6 +98,11 @@ impl PixelBuffer {
     /// Creates a `PixelBuffer` from validated planes.
     pub fn from_planes(planes: Vec<Plane>) -> Self {
         Self { planes }
+    }
+
+    /// Consumes the `PixelBuffer` and returns its owned planes for buffer recycling.
+    pub fn into_planes(self) -> Vec<Plane> {
+        self.planes
     }
 
     /// Returns all planes in this buffer.

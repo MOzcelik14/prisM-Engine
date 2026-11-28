@@ -59,6 +59,13 @@ impl CodecRegistry {
         self.decoders.iter().map(|entry| &entry.descriptor)
     }
 
+    /// Returns `true` if at least one registered decoder supports `codec_id`.
+    pub fn supports_decoder(&self, codec_id: &CodecId) -> bool {
+        self.decoders
+            .iter()
+            .any(|entry| &entry.descriptor.codec_id == codec_id)
+    }
+
     /// Creates a decoder for `params` using the first matching registered backend.
     pub fn create_decoder(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
         for entry in &self.decoders {

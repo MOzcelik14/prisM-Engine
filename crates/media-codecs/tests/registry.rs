@@ -49,6 +49,8 @@ fn registry_resolves_registered_decoder_and_rejects_unknown() {
     );
 
     assert_eq!(registry.decoders().count(), 1);
+    assert!(registry.supports_decoder(&CodecId::H264));
+    assert!(!registry.supports_decoder(&CodecId::H265));
     let mut decoder = registry.create_decoder(&h264_params).unwrap();
     assert_eq!(decoder.codec_id(), CodecId::H264);
     assert!(matches!(

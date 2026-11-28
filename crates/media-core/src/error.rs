@@ -55,6 +55,24 @@ pub enum MediaError {
     },
 }
 
+impl MediaError {
+    /// Returns `true` for non-fatal flow-control states (`NeedMoreData`, `EndOfStream`).
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(self, Self::NeedMoreData | Self::EndOfStream)
+    }
+
+    /// Returns `true` if this error indicates an unsupported codec, allowing callers
+    /// to trigger a fallback backend cleanly.
+    pub const fn is_unsupported_codec(&self) -> bool {
+        matches!(self, Self::UnsupportedCodec(_))
+    }
+
+    /// Returns `true` if this error indicates an unsupported container format or codec.
+    pub const fn is_unsupported(&self) -> bool {
+        matches!(self, Self::UnsupportedCodec(_) | Self::UnsupportedFormat(_))
+    }
+}
+
 impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

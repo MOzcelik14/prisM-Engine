@@ -75,4 +75,35 @@ fn packet_flags_and_stream_lookup() {
 fn io_unexpected_eof_maps_cleanly() {
     let err: MediaError = io::Error::new(io::ErrorKind::UnexpectedEof, "eof").into();
     assert!(matches!(err, MediaError::UnexpectedEof));
+    assert!(!err.is_recoverable());
+    assert!(MediaError::NeedMoreData.is_recoverable());
+    assert!(MediaError::EndOfStream.is_recoverable());
+    assert!(MediaError::UnsupportedCodec(CodecId::H265).is_unsupported_codec());
+    assert!(MediaError::UnsupportedFormat("mkv".to_owned()).is_unsupported());
+}
+
+#[test]
+fn rational_timebase_and_checked_timestamp_math() {
+    let ntsc = Rational::new(30_000, 1001).unwrap();
+    let tb = TimeBase::from_rational(ntsc).unwrap();
+    assert_eq!(tb.as_rational(), ntsc);
+
+    let ts = Timestamp::new(100, tb);
+    assert_eq!(ts.checked_add(50).unwrap().value, 150);
+    assert_eq!(ts.checked_sub(40).unwrap().value, 60);
+    assert_eq!(Timestamp::new(i64::MAX, tb).checked_add(1), None);
+
+    let mut meta = Metadata::new();
+    meta.insert("timecode", "01:00:05:12");
+    let stream = Stream {
+        id: StreamId(1),
+        index: 0,
+        media_type: MediaType::Video,
+        codec: CodecParameters::new(CodecId::H264),
+        time_base: tb,
+        duration: None,
+        start_time: None,
+        metadata: meta,
+    };
+    assert_eq!(stream.start_timecode(), Some("01:00:05:12"));
 }

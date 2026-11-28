@@ -76,6 +76,13 @@ pub struct Stream {
     pub metadata: Metadata,
 }
 
+impl Stream {
+    /// Returns the optional SMPTE start timecode tag (`"timecode"`) if present in metadata.
+    pub fn start_timecode(&self) -> Option<&str> {
+        self.metadata.get("timecode")
+    }
+}
+
 /// Container-level summary of a media source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaInfo {

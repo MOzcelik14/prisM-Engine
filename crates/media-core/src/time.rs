@@ -85,6 +85,19 @@ impl TimeBase {
         self.den
     }
 
+    /// Converts a [`Rational`] into a validated [`TimeBase`].
+    pub fn from_rational(rational: Rational) -> Result<Self> {
+        Self::new(rational.num, rational.den)
+    }
+
+    /// Returns this time base as a [`Rational`].
+    pub const fn as_rational(self) -> Rational {
+        Rational {
+            num: self.num,
+            den: self.den,
+        }
+    }
+
     /// Converts a tick count in this time base to seconds as `f64`.
     #[allow(clippy::cast_precision_loss)]
     pub fn ticks_to_seconds_f64(self, ticks: i64) -> f64 {
@@ -141,5 +154,19 @@ impl Timestamp {
         }
         let nanos = TimeBase::rescale(self.value, self.time_base, TimeBase::NANOS)?;
         u64::try_from(nanos).ok().map(Duration::from_nanos)
+    }
+
+    /// Adds `ticks` (in `self.time_base` units) using checked integer arithmetic.
+    pub fn checked_add(self, ticks: i64) -> Option<Self> {
+        self.value
+            .checked_add(ticks)
+            .map(|value| Self::new(value, self.time_base))
+    }
+
+    /// Subtracts `ticks` (in `self.time_base` units) using checked integer arithmetic.
+    pub fn checked_sub(self, ticks: i64) -> Option<Self> {
+        self.value
+            .checked_sub(ticks)
+            .map(|value| Self::new(value, self.time_base))
     }
 }
