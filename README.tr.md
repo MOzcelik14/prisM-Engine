@@ -43,7 +43,7 @@ Ayrıntılı teknik açıklamalar için [ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)
 | Crate | Sorumluluk | Mevcut Durum |
 | :--- | :--- | :--- |
 | `media-core` | Temel tipler (`Packet`, `Frame`, `TimeBase`, `Timestamp`, `Stream`, `MediaInfo`, `MediaError`) | Faz 0 tamamlandı |
-| `media-io` | G/Ç arayüzleri ve okuyucular (`MediaSource`, `FileSource`, `MemorySource`, `ByteReader`) | Faz 0 tamamlandı |
+| `media-io` | G/Ç arayüzleri, okuyucular ve bit akışı ayrıştırıcı (`MediaSource`, `FileSource`, `MemorySource`, `StreamSource`, `ByteReader`, `BitReader`) | Faz 1 tamamlandı |
 | `media-container` | Kapsayıcı (container) arayüzleri (`Demuxer`, `Muxer`, `ProbeResult`) | Faz 0 arayüzleri |
 | `media-video` | Video tamponları ve formatları (`VideoFrame`, `Plane`, `PixelFormat`, `ColorSpace`) | Faz 0 tamamlandı |
 | `media-audio` | Ses tamponları ve formatları (`AudioFrame`, `AudioBuffer`, `SampleFormat`, `ChannelLayout`) | Faz 0 tamamlandı |

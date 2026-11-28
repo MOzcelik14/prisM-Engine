@@ -12,7 +12,7 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 **Çıkış Kriteri:** Workspace `-D warnings` ile derlenir, Clippy pedantic geçer ve tüm birim/entegrasyon/dokümantasyon testleri başarılı olur.
 
-## Faz 1 — Medya G/Ç ve Bit Akışı Ayrıştırma
+## Faz 1 — Medya G/Ç ve Bit Akışı Ayrıştırma (Tamamlandı)
 - Tamponlu akış ve arama yapılamayan (non-seekable) `MediaSource` desteği
 - H.264 SPS/PPS/slice başlıkları için Exp-Golomb (`ue(v)`, `se(v)`) destekli bit akışı okuyucusu (`BitReader`)
 - Bozuk, kesilmiş ve taşma sınırındaki girdiler için test paketleri

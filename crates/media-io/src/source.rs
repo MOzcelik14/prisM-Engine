@@ -163,3 +163,54 @@ impl<T: AsRef<[u8]> + Send> MediaSource for MemorySource<T> {
         Ok(self.cursor.seek(SeekFrom::Start(offset))?)
     }
 }
+
+/// Non-seekable, buffered streaming media source wrapping any [`Read`] + [`Send`] reader
+/// (e.g., pipes, network streams, or standard input).
+#[derive(Debug)]
+pub struct StreamSource<R> {
+    reader: BufReader<R>,
+    bytes_read: u64,
+}
+
+impl<R: Read> StreamSource<R> {
+    /// Creates a new buffered `StreamSource` starting at byte position 0.
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            bytes_read: 0,
+        }
+    }
+
+    /// Consumes the `StreamSource` and returns the inner `BufReader`.
+    pub fn into_inner(self) -> BufReader<R> {
+        self.reader
+    }
+}
+
+impl<R: Read> Read for StreamSource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: Read + Send> MediaSource for StreamSource<R> {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn len(&self) -> Option<u64> {
+        None
+    }
+
+    fn position(&mut self) -> Result<u64> {
+        Ok(self.bytes_read)
+    }
+
+    fn seek_to(&mut self, _offset: u64) -> Result<u64> {
+        Err(MediaError::UnsupportedFormat(
+            "stream source does not support seeking".to_owned(),
+        ))
+    }
+}

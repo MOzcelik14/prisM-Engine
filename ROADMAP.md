@@ -12,7 +12,7 @@ This roadmap outlines the phased engineering milestones for **prisM. Engine**, p
 
 **Exit Criteria:** Workspace builds with `-D warnings`, Clippy pedantic passes, and all unit/integration/doc tests pass.
 
-## Phase 1 — Media I/O & Bitstream Parsing
+## Phase 1 — Media I/O & Bitstream Parsing (Complete)
 - Buffered streaming and non-seekable `MediaSource` support
 - Bitstream reader (`BitReader`) with Exp-Golomb (`ue(v)`, `se(v)`) support for H.264 SPS/PPS/slice headers
 - Adversarial, truncated, and overflow-boundary test suites

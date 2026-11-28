@@ -1,7 +1,9 @@
 //! Integration tests for `media-io`.
 
+use std::io::Cursor;
+
 use media_core::MediaError;
-use media_io::{ByteReader, MediaSource, MemorySource};
+use media_io::{ByteReader, MediaSource, MemorySource, StreamSource};
 
 #[test]
 fn memory_source_read_seek_and_bounds() {
@@ -49,4 +51,30 @@ fn byte_reader_parses_be_and_rejects_unbounded_allocations() {
     let mut reader2 = ByteReader::new(MemorySource::from_slice(&raw));
     let err2 = reader2.read_vec_bounded(1_000_000_000, 1024).unwrap_err();
     assert!(matches!(err2, MediaError::InvalidData(_)));
+}
+
+#[test]
+fn stream_source_non_seekable_skip_and_position() {
+    let payload = b"\x00\x00\x01moov\xFF\xFE\x80\x00\x00\x01".to_vec();
+    let mut stream = StreamSource::new(Cursor::new(payload));
+
+    assert!(!stream.is_seekable());
+    assert_eq!(stream.len(), None);
+    assert_eq!(stream.position().unwrap(), 0);
+    assert!(matches!(
+        stream.seek_to(0),
+        Err(MediaError::UnsupportedFormat(_))
+    ));
+
+    stream.skip(3).unwrap();
+    assert_eq!(stream.position().unwrap(), 3);
+
+    let mut reader = ByteReader::new(stream);
+    assert_eq!(reader.read_fourcc().unwrap(), *b"moov");
+    assert_eq!(reader.read_i16_be().unwrap(), -2);
+    assert_eq!(reader.read_u24_be().unwrap(), 0x80_0000);
+    assert_eq!(reader.inner_mut().position().unwrap(), 12);
+
+    let skip_err = reader.inner_mut().skip(10).unwrap_err();
+    assert!(matches!(skip_err, MediaError::UnexpectedEof));
 }

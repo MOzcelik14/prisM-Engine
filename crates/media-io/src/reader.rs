@@ -59,6 +59,28 @@ impl<R: Read> ByteReader<R> {
         Ok(u32::from_be_bytes(buf))
     }
 
+    /// Reads a big-endian 24-bit unsigned integer into the lower 24 bits of a `u32`
+    /// (common in ISO BMFF `FullBox` flags).
+    pub fn read_u24_be(&mut self) -> Result<u32> {
+        let mut buf = [0_u8; 3];
+        self.read_exact(&mut buf)?;
+        Ok((u32::from(buf[0]) << 16) | (u32::from(buf[1]) << 8) | u32::from(buf[2]))
+    }
+
+    /// Reads a big-endian `i16`.
+    pub fn read_i16_be(&mut self) -> Result<i16> {
+        let mut buf = [0_u8; 2];
+        self.read_exact(&mut buf)?;
+        Ok(i16::from_be_bytes(buf))
+    }
+
+    /// Reads a big-endian `i32`.
+    pub fn read_i32_be(&mut self) -> Result<i32> {
+        let mut buf = [0_u8; 4];
+        self.read_exact(&mut buf)?;
+        Ok(i32::from_be_bytes(buf))
+    }
+
     /// Reads a little-endian `u32`.
     pub fn read_u32_le(&mut self) -> Result<u32> {
         let mut buf = [0_u8; 4];
