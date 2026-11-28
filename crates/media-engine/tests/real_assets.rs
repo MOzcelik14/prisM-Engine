@@ -38,6 +38,46 @@ fn real_x264_baseline_intra_mp4_demux_and_decode() {
         }
     }
     assert_eq!(frames.len(), 5);
+
+    let yuv_path = asset_path("synth_64x64_baseline_intra.yuv");
+    if yuv_path.exists() {
+        let ref_yuv = std::fs::read(&yuv_path).unwrap();
+        let frame_bytes = 64 * 64 * 3 / 2;
+        assert_eq!(ref_yuv.len(), 5 * frame_bytes);
+        for (idx, vf) in frames.iter().enumerate() {
+            let off = idx * frame_bytes;
+            let yp = &vf.buffer.planes()[0];
+            let up = &vf.buffer.planes()[1];
+            let vp = &vf.buffer.planes()[2];
+            let psnr = y_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + 64 * 64]);
+            let psnr_u = plane_psnr(
+                up.data(),
+                up.stride(),
+                &ref_yuv[off + 64 * 64..off + 64 * 64 + 32 * 32],
+                32,
+                32,
+            );
+            let psnr_v = plane_psnr(
+                vp.data(),
+                vp.stride(),
+                &ref_yuv[off + 64 * 64 + 32 * 32..off + frame_bytes],
+                32,
+                32,
+            );
+            assert!(
+                psnr > 25.0,
+                "intra frame {idx} Y PSNR too low: {psnr:.2} dB"
+            );
+            assert!(
+                psnr_u > 25.0,
+                "intra frame {idx} U PSNR too low: {psnr_u:.2} dB"
+            );
+            assert!(
+                psnr_v > 25.0,
+                "intra frame {idx} V PSNR too low: {psnr_v:.2} dB"
+            );
+        }
+    }
 }
 
 #[test]
@@ -66,4 +106,62 @@ fn real_x264_h264_pcm_mov_demux_and_decode() {
     }
     assert_eq!(v_count, 5);
     assert!(a_count > 0);
+}
+
+#[test]
+fn real_x264_baseline_gop_mp4_demux_and_decode() {
+    let mp4_path = asset_path("synth_64x64_baseline_gop.mp4");
+    if !mp4_path.exists() {
+        return;
+    }
+
+    let src = FileSource::open(&mp4_path).unwrap();
+    let mut session = MediaSession::open_mp4_builtin(src).unwrap();
+
+    let mut frames = Vec::new();
+    loop {
+        match session.next_frame() {
+            Ok((_id, DecodedFrame::Video(vf))) => frames.push(vf),
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!(
+                "decode failed on real x264 GOP MP4 after {} frames: {e}",
+                frames.len()
+            ),
+        }
+    }
+    assert_eq!(frames.len(), 5);
+
+    let yuv_path = asset_path("synth_64x64_baseline_gop.yuv");
+    if yuv_path.exists() {
+        let ref_yuv = std::fs::read(&yuv_path).unwrap();
+        let frame_bytes = 64 * 64 * 3 / 2;
+        assert_eq!(ref_yuv.len(), 5 * frame_bytes);
+        for (idx, vf) in frames.iter().enumerate() {
+            let off = idx * frame_bytes;
+            let yp = &vf.buffer.planes()[0];
+            let psnr = y_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + 64 * 64]);
+            assert!(psnr > 25.0, "gop frame {idx} Y PSNR too low: {psnr:.2} dB");
+        }
+    }
+}
+
+fn y_psnr(data: &[u8], stride: usize, ref_y: &[u8]) -> f64 {
+    plane_psnr(data, stride, ref_y, 64, 64)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn plane_psnr(data: &[u8], stride: usize, ref_plane: &[u8], w: usize, h: usize) -> f64 {
+    let mut sse = 0_f64;
+    for y in 0..h {
+        for x in 0..w {
+            let diff = f64::from(data[y * stride + x]) - f64::from(ref_plane[y * w + x]);
+            sse += diff * diff;
+        }
+    }
+    if sse == 0.0 {
+        return 99.0;
+    }
+    let mse = sse / ((w * h) as f64);
+    10.0 * (255.0 * 255.0 / mse).log10()
 }

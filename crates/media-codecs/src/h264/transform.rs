@@ -36,6 +36,17 @@ pub fn dequant_4x4(coeffs: &mut [i32; 16], qp: u8, skip_dc: bool) {
     }
 }
 
+/// Dequantizes a 2x2 chroma DC block after Hadamard transform (ITU-T H.264 §8.5.8).
+pub fn dequant_chroma_dc(dc: &mut [i32; 4], qp: u8) {
+    let qp_clamped = qp.min(51);
+    let qp_per = usize::from(qp_clamped / 6);
+    let qp_rem = usize::from(qp_clamped % 6);
+    let scale = LEVEL_SCALE_4X4[qp_rem][0];
+    for coeff in dc.iter_mut() {
+        *coeff = (*coeff * scale) << qp_per;
+    }
+}
+
 /// Performs the exact ITU-T H.264 §8.5.12 4x4 inverse integer transform.
 ///
 /// Input `coeffs` is in row-major order; `out` receives the spatial residual

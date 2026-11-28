@@ -11,11 +11,14 @@ use media_io::BitReader;
 use media_video::VideoFrame;
 
 use crate::h264::cavlc::decode_cavlc_block;
+use crate::h264::dpb::DecodedPictureBuffer;
 use crate::h264::intra::{
     Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
     predict_intra_4x4, predict_intra_8x8_chroma, predict_intra_16x16,
 };
-use crate::h264::transform::{dequant_4x4, hadamard_2x2, hadamard_4x4, idct_4x4};
+use crate::h264::transform::{
+    dequant_4x4, dequant_chroma_dc, hadamard_2x2, hadamard_4x4, idct_4x4,
+};
 
 /// ITU-T H.264 Fig. 6-14: 4x4 luma block index (`0..16`) -> pixel `(x, y)` inside a 16x16 MB.
 const LUMA_4X4_POS: [(usize, usize); 16] = [
@@ -63,6 +66,12 @@ pub struct MacroblockContext {
     pub mb_is_intra: Vec<bool>,
     /// Per-macroblock motion vectors `(mv_x, mv_y)` in quarter-pel units.
     pub mvs: Vec<(i32, i32)>,
+    /// Per-4x4-block motion vectors in quarter-pel units (indexed by `LUMA_4X4_IDX[by][bx]`).
+    mv_grid: Vec<[(i32, i32); 16]>,
+    /// Per-4x4-block L0 reference index (`-1` = intra / unavailable).
+    ref_grid: Vec<[i8; 16]>,
+    /// `chroma_qp_index_offset` from active PPS.
+    pub chroma_qp_index_offset: i32,
     qp: i32,
 }
 
@@ -80,35 +89,184 @@ impl MacroblockContext {
             mb_qps: vec![init_qp as u8; total],
             mb_is_intra: vec![true; total],
             mvs: vec![(0, 0); total],
+            mv_grid: vec![[(0, 0); 16]; total],
+            ref_grid: vec![[-1_i8; 16]; total],
+            chroma_qp_index_offset: 0,
             qp: init_qp,
         }
     }
 
-    fn predict_mv(&self, mb_x: usize, mb_y: usize) -> (i32, i32) {
-        let a = if mb_x > 0 {
-            Some(self.mvs[mb_y * self.mb_w + (mb_x - 1)])
+    fn chroma_qp(&self, qp_y: u8) -> u8 {
+        const CHROMA_QP_TABLE: [u8; 22] = [
+            29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+        ];
+        let q_pi = (i32::from(qp_y) + self.chroma_qp_index_offset).clamp(0, 51);
+        if q_pi < 30 {
+            q_pi as u8
         } else {
-            None
-        };
-        let b = if mb_y > 0 {
-            Some(self.mvs[(mb_y - 1) * self.mb_w + mb_x])
-        } else {
-            None
-        };
-        let c = if mb_y > 0 && mb_x + 1 < self.mb_w {
-            Some(self.mvs[(mb_y - 1) * self.mb_w + (mb_x + 1)])
-        } else if mb_y > 0 && mb_x > 0 {
-            Some(self.mvs[(mb_y - 1) * self.mb_w + (mb_x - 1)])
-        } else {
-            None
-        };
-        match (a, b, c) {
-            (Some(va), Some(vb), Some(vc)) => {
-                (median3(va.0, vb.0, vc.0), median3(va.1, vb.1, vc.1))
+            CHROMA_QP_TABLE[(q_pi - 30) as usize]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_rect_mv(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: (i32, i32),
+        ref_idx: i8,
+    ) {
+        let mb_idx = mb_y * self.mb_w + mb_x;
+        for dy in 0..bh4 {
+            for dx in 0..bw4 {
+                let blk = LUMA_4X4_IDX[by + dy][bx + dx];
+                self.mv_grid[mb_idx][blk] = mv;
+                self.ref_grid[mb_idx][blk] = ref_idx;
             }
-            (Some(va), None, None) => va,
-            (None, Some(vb), None) => vb,
+        }
+        self.mvs[mb_idx] = mv;
+    }
+
+    fn get_4x4_mv_ref(&self, x4: isize, y4: isize) -> Option<((i32, i32), i8)> {
+        if x4 < 0 || y4 < 0 || x4 >= (self.mb_w * 4) as isize {
+            return None;
+        }
+        let ux = x4 as usize;
+        let uy = y4 as usize;
+        let mb_idx = (uy / 4) * self.mb_w + (ux / 4);
+        let blk = LUMA_4X4_IDX[uy % 4][ux % 4];
+        Some((self.mv_grid[mb_idx][blk], self.ref_grid[mb_idx][blk]))
+    }
+
+    fn neighbor_c_or_d(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+    ) -> Option<((i32, i32), i8)> {
+        let x4 = (mb_x * 4 + bx) as isize;
+        let y4 = (mb_y * 4 + by) as isize;
+        let cx = x4 + bw4 as isize;
+        let cy = y4 - 1;
+        let c_avail = if cy < 0 || cx >= (self.mb_w * 4) as isize {
+            false
+        } else {
+            let cmb_x = (cx as usize) / 4;
+            let cmb_y = (cy as usize) / 4;
+            let cur_mb = mb_y * self.mb_w + mb_x;
+            let c_mb = cmb_y * self.mb_w + cmb_x;
+            match c_mb.cmp(&cur_mb) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => {
+                    LUMA_4X4_IDX[(cy as usize) % 4][(cx as usize) % 4] < LUMA_4X4_IDX[by][bx]
+                }
+                std::cmp::Ordering::Greater => false,
+            }
+        };
+        if c_avail {
+            self.get_4x4_mv_ref(cx, cy)
+        } else {
+            self.get_4x4_mv_ref(x4 - 1, y4 - 1)
+        }
+    }
+
+    fn predict_mv_4x4(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        cur_ref: i8,
+    ) -> (i32, i32) {
+        let x4 = (mb_x * 4 + bx) as isize;
+        let y4 = (mb_y * 4 + by) as isize;
+        let a = self.get_4x4_mv_ref(x4 - 1, y4);
+        let b = self.get_4x4_mv_ref(x4, y4 - 1);
+        let c = self.neighbor_c_or_d(mb_x, mb_y, bx, by, bw4);
+
+        if b.is_none() && c.is_none() {
+            return a.map_or((0, 0), |(mv, _)| mv);
+        }
+
+        let mut match_count = 0_u8;
+        let mut matched_mv = (0_i32, 0_i32);
+        for n in [a, b, c].into_iter().flatten() {
+            if n.1 == cur_ref {
+                match_count += 1;
+                matched_mv = n.0;
+            }
+        }
+        if match_count == 1 {
+            return matched_mv;
+        }
+
+        let va = a.map_or((0, 0), |(mv, _)| mv);
+        let vb = b.map_or((0, 0), |(mv, _)| mv);
+        let vc = c.map_or((0, 0), |(mv, _)| mv);
+        (median3(va.0, vb.0, vc.0), median3(va.1, vb.1, vc.1))
+    }
+
+    fn predict_mv_pskip(&self, mb_x: usize, mb_y: usize) -> (i32, i32) {
+        let x4 = (mb_x * 4) as isize;
+        let y4 = (mb_y * 4) as isize;
+        let a = self.get_4x4_mv_ref(x4 - 1, y4);
+        let b = self.get_4x4_mv_ref(x4, y4 - 1);
+        match (a, b) {
+            (Some((mv_a, ref_a)), Some((mv_b, ref_b))) => {
+                if (ref_a == 0 && mv_a == (0, 0)) || (ref_b == 0 && mv_b == (0, 0)) {
+                    (0, 0)
+                } else {
+                    self.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, 0)
+                }
+            }
             _ => (0, 0),
+        }
+    }
+
+    fn predict_mv_16x8(&self, mb_x: usize, mb_y: usize, part: usize, cur_ref: i8) -> (i32, i32) {
+        let x4 = (mb_x * 4) as isize;
+        let y4 = (mb_y * 4 + part * 2) as isize;
+        if part == 0 {
+            if let Some((mv_b, ref_b)) = self.get_4x4_mv_ref(x4, y4 - 1)
+                && ref_b == cur_ref
+            {
+                return mv_b;
+            }
+            self.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, cur_ref)
+        } else {
+            if let Some((mv_a, ref_a)) = self.get_4x4_mv_ref(x4 - 1, y4)
+                && ref_a == cur_ref
+            {
+                return mv_a;
+            }
+            self.predict_mv_4x4(mb_x, mb_y, 0, 2, 4, cur_ref)
+        }
+    }
+
+    fn predict_mv_8x16(&self, mb_x: usize, mb_y: usize, part: usize, cur_ref: i8) -> (i32, i32) {
+        let x4 = (mb_x * 4 + part * 2) as isize;
+        let y4 = (mb_y * 4) as isize;
+        if part == 0 {
+            if let Some((mv_a, ref_a)) = self.get_4x4_mv_ref(x4 - 1, y4)
+                && ref_a == cur_ref
+            {
+                return mv_a;
+            }
+            self.predict_mv_4x4(mb_x, mb_y, 0, 0, 2, cur_ref)
+        } else {
+            if let Some((mv_c, ref_c)) = self.neighbor_c_or_d(mb_x, mb_y, 2, 0, 2)
+                && ref_c == cur_ref
+            {
+                return mv_c;
+            }
+            self.predict_mv_4x4(mb_x, mb_y, 2, 0, 2, cur_ref)
         }
     }
 
@@ -200,12 +358,30 @@ fn combine_nc(left: Option<u8>, top: Option<u8>) -> i8 {
     }
 }
 
-/// Decodes a CAVLC P-slice (`mb_skip_run` + `P_L0_16x16` + Intra MBs) into `frame`
-/// using `ref_l0` as the reference picture.
+fn read_te(br: &mut BitReader<'_>, max: u32) -> Result<u32> {
+    match max {
+        0 => Ok(0),
+        1 => Ok(u32::from(!br.read_bit()?)),
+        _ => br.read_ue(),
+    }
+}
+
+fn resolve_ref_l0(dpb: &DecodedPictureBuffer, ref_idx: u32) -> Result<&VideoFrame> {
+    dpb.get_ref_l0(ref_idx as usize)
+        .map(|r| &r.frame)
+        .ok_or_else(|| {
+            MediaError::InvalidData(format!("P-slice ref_idx_l0 {ref_idx} out of DPB bounds"))
+        })
+}
+
+/// Decodes a CAVLC P-slice (`mb_skip_run` + `P_L0_*` / `P_8x8` + Intra MBs) into `frame`
+/// using `dpb` for L0 reference pictures.
+#[allow(clippy::too_many_lines)]
 pub fn decode_cavlc_p_slice(
     br: &mut BitReader<'_>,
     frame: &mut VideoFrame,
-    ref_l0: &VideoFrame,
+    dpb: &DecodedPictureBuffer,
+    num_ref_idx_l0_active_minus1: u32,
     ctx: &mut MacroblockContext,
     total_mbs: usize,
 ) -> Result<()> {
@@ -221,10 +397,11 @@ pub fn decode_cavlc_p_slice(
             }
             let mb_x = mb_idx % ctx.mb_w;
             let mb_y = mb_idx / ctx.mb_w;
-            let (mv_x, mv_y) = ctx.predict_mv(mb_x, mb_y);
-            ctx.mvs[mb_idx] = (mv_x, mv_y);
+            let (mv_x, mv_y) = ctx.predict_mv_pskip(mb_x, mb_y);
+            ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), 0);
             ctx.mb_is_intra[mb_idx] = false;
             ctx.mb_qps[mb_idx] = ctx.qp as u8;
+            let ref_l0 = resolve_ref_l0(dpb, 0)?;
             copy_mc_16x16(ref_l0, frame, mb_x, mb_y, mv_x, mv_y);
             mb_idx += 1;
         }
@@ -235,16 +412,67 @@ pub fn decode_cavlc_p_slice(
         let mb_x = mb_idx % ctx.mb_w;
         let mb_y = mb_idx / ctx.mb_w;
         let mb_type = br.read_ue()?;
-        if mb_type == 0 {
-            // P_L0_16x16
-            let (mvp_x, mvp_y) = ctx.predict_mv(mb_x, mb_y);
-            let mvd_x = br.read_se()?;
-            let mvd_y = br.read_se()?;
-            let mv_x = mvp_x + mvd_x;
-            let mv_y = mvp_y + mvd_y;
-            ctx.mvs[mb_idx] = (mv_x, mv_y);
+        if mb_type <= 4 {
             ctx.mb_is_intra[mb_idx] = false;
-            copy_mc_16x16(ref_l0, frame, mb_x, mb_y, mv_x, mv_y);
+            match mb_type {
+                0 => {
+                    // P_L0_16x16
+                    let ref_idx = read_te(br, num_ref_idx_l0_active_minus1)?;
+                    let ref_l0 = resolve_ref_l0(dpb, ref_idx)?;
+                    let (mvp_x, mvp_y) = ctx.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, ref_idx as i8);
+                    let mv_x = mvp_x + br.read_se()?;
+                    let mv_y = mvp_y + br.read_se()?;
+                    ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), ref_idx as i8);
+                    copy_mc_rect(ref_l0, frame, mb_x * 16, mb_y * 16, 16, 16, mv_x, mv_y);
+                }
+                1 => {
+                    // P_L0_L0_16x8
+                    let ref_idx0 = read_te(br, num_ref_idx_l0_active_minus1)?;
+                    let ref_idx1 = read_te(br, num_ref_idx_l0_active_minus1)?;
+                    let ref0 = resolve_ref_l0(dpb, ref_idx0)?;
+                    let ref1 = resolve_ref_l0(dpb, ref_idx1)?;
+                    let (mvp0_x, mvp0_y) = ctx.predict_mv_16x8(mb_x, mb_y, 0, ref_idx0 as i8);
+                    let mv0_x = mvp0_x + br.read_se()?;
+                    let mv0_y = mvp0_y + br.read_se()?;
+                    ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 2, (mv0_x, mv0_y), ref_idx0 as i8);
+                    let (mvp1_x, mvp1_y) = ctx.predict_mv_16x8(mb_x, mb_y, 1, ref_idx1 as i8);
+                    let mv1_x = mvp1_x + br.read_se()?;
+                    let mv1_y = mvp1_y + br.read_se()?;
+                    ctx.set_rect_mv(mb_x, mb_y, 0, 2, 4, 2, (mv1_x, mv1_y), ref_idx1 as i8);
+                    copy_mc_rect(ref0, frame, mb_x * 16, mb_y * 16, 16, 8, mv0_x, mv0_y);
+                    copy_mc_rect(ref1, frame, mb_x * 16, mb_y * 16 + 8, 16, 8, mv1_x, mv1_y);
+                }
+                2 => {
+                    // P_L0_L0_8x16
+                    let ref_idx0 = read_te(br, num_ref_idx_l0_active_minus1)?;
+                    let ref_idx1 = read_te(br, num_ref_idx_l0_active_minus1)?;
+                    let ref0 = resolve_ref_l0(dpb, ref_idx0)?;
+                    let ref1 = resolve_ref_l0(dpb, ref_idx1)?;
+                    let (mvp0_x, mvp0_y) = ctx.predict_mv_8x16(mb_x, mb_y, 0, ref_idx0 as i8);
+                    let mv0_x = mvp0_x + br.read_se()?;
+                    let mv0_y = mvp0_y + br.read_se()?;
+                    ctx.set_rect_mv(mb_x, mb_y, 0, 0, 2, 4, (mv0_x, mv0_y), ref_idx0 as i8);
+                    let (mvp1_x, mvp1_y) = ctx.predict_mv_8x16(mb_x, mb_y, 1, ref_idx1 as i8);
+                    let mv1_x = mvp1_x + br.read_se()?;
+                    let mv1_y = mvp1_y + br.read_se()?;
+                    ctx.set_rect_mv(mb_x, mb_y, 2, 0, 2, 4, (mv1_x, mv1_y), ref_idx1 as i8);
+                    copy_mc_rect(ref0, frame, mb_x * 16, mb_y * 16, 8, 16, mv0_x, mv0_y);
+                    copy_mc_rect(ref1, frame, mb_x * 16 + 8, mb_y * 16, 8, 16, mv1_x, mv1_y);
+                }
+                _ => {
+                    // P_8x8 (3) / P_8x8ref0 (4)
+                    decode_p8x8(
+                        br,
+                        dpb,
+                        num_ref_idx_l0_active_minus1,
+                        mb_type == 3,
+                        frame,
+                        ctx,
+                        mb_x,
+                        mb_y,
+                    )?;
+                }
+            }
 
             let cbp_code = usize::try_from(br.read_ue()?)
                 .map_err(|_| MediaError::InvalidData("P-MB CBP overflow".to_owned()))?;
@@ -259,17 +487,22 @@ pub fn decode_cavlc_p_slice(
                 let cbp_luma = cbp & 0x0F;
                 let cbp_chroma = (cbp >> 4) & 0x03;
                 apply_inter_luma_residual(br, frame, ctx, mb_idx, mb_x, mb_y, cbp_luma, qp)?;
-                apply_inter_chroma_residual(br, frame, ctx, mb_idx, mb_x, mb_y, cbp_chroma, qp)?;
+                apply_inter_chroma_residual(
+                    br,
+                    frame,
+                    ctx,
+                    mb_idx,
+                    mb_x,
+                    mb_y,
+                    cbp_chroma,
+                    ctx.chroma_qp(qp),
+                )?;
             } else {
                 ctx.mb_qps[mb_idx] = ctx.qp as u8;
             }
-        } else if mb_type >= 5 {
+        } else {
             // Intra MB inside P-slice (mb_type - 5 maps to I-slice mb_type 0..=25)
             decode_cavlc_i_macroblock_with_type(br, frame, ctx, mb_idx, mb_type - 5)?;
-        } else {
-            return Err(MediaError::UnsupportedFormat(format!(
-                "P-slice sub-partition mb_type {mb_type} not yet supported"
-            )));
         }
         mb_idx += 1;
     }
@@ -281,6 +514,135 @@ const INTER_CBP_MAP: [u8; 48] = [
     0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
     36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
+
+#[allow(clippy::too_many_arguments)]
+fn decode_p8x8(
+    br: &mut BitReader<'_>,
+    dpb: &DecodedPictureBuffer,
+    num_ref_idx_l0_active_minus1: u32,
+    has_ref_idx: bool,
+    frame: &mut VideoFrame,
+    ctx: &mut MacroblockContext,
+    mb_x: usize,
+    mb_y: usize,
+) -> Result<()> {
+    let mut sub_types = [0_u32; 4];
+    for slot in &mut sub_types {
+        *slot = br.read_ue()?;
+    }
+    let mut ref_idxs = [0_u32; 4];
+    if has_ref_idx && num_ref_idx_l0_active_minus1 > 0 {
+        for slot in &mut ref_idxs {
+            *slot = read_te(br, num_ref_idx_l0_active_minus1)?;
+        }
+    }
+    for (sub_idx, &sub_t) in sub_types.iter().enumerate() {
+        let ref_idx = ref_idxs[sub_idx];
+        let ref_i8 = ref_idx as i8;
+        let ref_l0 = resolve_ref_l0(dpb, ref_idx)?;
+        let bx = (sub_idx % 2) * 2;
+        let by = (sub_idx / 2) * 2;
+        let sx = mb_x * 16 + bx * 4;
+        let sy = mb_y * 16 + by * 4;
+        match sub_t {
+            0 => {
+                let (mvp_x, mvp_y) = ctx.predict_mv_4x4(mb_x, mb_y, bx, by, 2, ref_i8);
+                let mv_x = mvp_x + br.read_se()?;
+                let mv_y = mvp_y + br.read_se()?;
+                ctx.set_rect_mv(mb_x, mb_y, bx, by, 2, 2, (mv_x, mv_y), ref_i8);
+                copy_mc_rect(ref_l0, frame, sx, sy, 8, 8, mv_x, mv_y);
+            }
+            1 => {
+                for (p, dy) in [0, 4].into_iter().enumerate() {
+                    let (mvp_x, mvp_y) = ctx.predict_mv_4x4(mb_x, mb_y, bx, by + p, 2, ref_i8);
+                    let mv_x = mvp_x + br.read_se()?;
+                    let mv_y = mvp_y + br.read_se()?;
+                    ctx.set_rect_mv(mb_x, mb_y, bx, by + p, 2, 1, (mv_x, mv_y), ref_i8);
+                    copy_mc_rect(ref_l0, frame, sx, sy + dy, 8, 4, mv_x, mv_y);
+                }
+            }
+            2 => {
+                for (p, dx) in [0, 4].into_iter().enumerate() {
+                    let (mvp_x, mvp_y) = ctx.predict_mv_4x4(mb_x, mb_y, bx + p, by, 1, ref_i8);
+                    let mv_x = mvp_x + br.read_se()?;
+                    let mv_y = mvp_y + br.read_se()?;
+                    ctx.set_rect_mv(mb_x, mb_y, bx + p, by, 1, 2, (mv_x, mv_y), ref_i8);
+                    copy_mc_rect(ref_l0, frame, sx + dx, sy, 4, 8, mv_x, mv_y);
+                }
+            }
+            _ => {
+                for (py, dy) in [0, 4].into_iter().enumerate() {
+                    for (px, dx) in [0, 4].into_iter().enumerate() {
+                        let (mvp_x, mvp_y) =
+                            ctx.predict_mv_4x4(mb_x, mb_y, bx + px, by + py, 1, ref_i8);
+                        let mv_x = mvp_x + br.read_se()?;
+                        let mv_y = mvp_y + br.read_se()?;
+                        ctx.set_rect_mv(mb_x, mb_y, bx + px, by + py, 1, 1, (mv_x, mv_y), ref_i8);
+                        copy_mc_rect(ref_l0, frame, sx + dx, sy + dy, 4, 4, mv_x, mv_y);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_mc_rect(
+    ref_frame: &VideoFrame,
+    dst: &mut VideoFrame,
+    dst_x: usize,
+    dst_y: usize,
+    bw: usize,
+    bh: usize,
+    mv_x: i32,
+    mv_y: i32,
+) {
+    let mut y_pred = vec![0_u8; bw * bh];
+    crate::h264::inter::mc_luma_block(
+        ref_frame,
+        dst_x as isize,
+        dst_y as isize,
+        bw,
+        bh,
+        mv_x,
+        mv_y,
+        &mut y_pred,
+    );
+    let y_plane = &mut dst.buffer.planes_mut()[0];
+    let y_stride = y_plane.stride();
+    let y_data = y_plane.data_mut();
+    for r in 0..bh {
+        let row = (dst_y + r) * y_stride + dst_x;
+        y_data[row..row + bw].copy_from_slice(&y_pred[r * bw..(r + 1) * bw]);
+    }
+
+    let cw = bw / 2;
+    let ch = bh / 2;
+    let cx = dst_x / 2;
+    let cy = dst_y / 2;
+    for plane_idx in [1_usize, 2] {
+        let mut c_pred = vec![0_u8; cw * ch];
+        crate::h264::inter::mc_chroma_block(
+            ref_frame,
+            plane_idx,
+            cx as isize,
+            cy as isize,
+            cw,
+            ch,
+            mv_x,
+            mv_y,
+            &mut c_pred,
+        );
+        let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
+        let c_stride = c_plane.stride();
+        let c_data = c_plane.data_mut();
+        for r in 0..ch {
+            let row = (cy + r) * c_stride + cx;
+            c_data[row..row + cw].copy_from_slice(&c_pred[r * cw..(r + 1) * cw]);
+        }
+    }
+}
 
 fn copy_mc_16x16(
     ref_frame: &VideoFrame,
@@ -389,10 +751,13 @@ fn apply_inter_chroma_residual(
     let _ = decode_cavlc_block(br, &mut tmp, 4, -1)?;
     dc_cb.copy_from_slice(&tmp[..4]);
     dc_cb = hadamard_2x2(&dc_cb);
+    dequant_chroma_dc(&mut dc_cb, qp);
 
+    tmp = [0_i32; 16];
     let _ = decode_cavlc_block(br, &mut tmp, 4, -1)?;
     dc_cr.copy_from_slice(&tmp[..4]);
     dc_cr = hadamard_2x2(&dc_cr);
+    dequant_chroma_dc(&mut dc_cr, qp);
 
     let mut ac_cb = [[0_i32; 16]; 4];
     let mut ac_cr = [[0_i32; 16]; 4];
@@ -600,7 +965,7 @@ fn decode_i4x4(
         let x0 = mb_x * 16 + bx_px;
         let y0 = mb_y * 16 + by_px;
 
-        let (top_buf, tr_buf, left_buf, tl) = read_4x4_neighbors(frame, x0, y0);
+        let (top_buf, tr_buf, left_buf, tl) = read_4x4_neighbors(frame, x0, y0, blk_idx);
         let mut pred = [0_u8; 16];
         predict_intra_4x4(
             mode,
@@ -660,6 +1025,7 @@ fn decode_chroma_8x8(
     chroma_mode: IntraChromaMode,
     qp: u8,
 ) -> Result<()> {
+    let qp = ctx.chroma_qp(qp);
     let mut dc_cb = [0_i32; 4];
     let mut dc_cr = [0_i32; 4];
     if cbp_chroma >= 1 {
@@ -667,11 +1033,13 @@ fn decode_chroma_8x8(
         let _ = decode_cavlc_block(br, &mut tmp_cb, 4, -1)?;
         dc_cb.copy_from_slice(&tmp_cb[..4]);
         dc_cb = hadamard_2x2(&dc_cb);
+        dequant_chroma_dc(&mut dc_cb, qp);
 
         let mut tmp_cr = [0_i32; 16];
         let _ = decode_cavlc_block(br, &mut tmp_cr, 4, -1)?;
         dc_cr.copy_from_slice(&tmp_cr[..4]);
         dc_cr = hadamard_2x2(&dc_cr);
+        dequant_chroma_dc(&mut dc_cr, qp);
     }
 
     let mut ac_cb = [[0_i32; 16]; 4];
@@ -788,7 +1156,12 @@ type FourByFourNeighbors = (
     Option<u8>,
 );
 
-fn read_4x4_neighbors(frame: &VideoFrame, x0: usize, y0: usize) -> FourByFourNeighbors {
+fn read_4x4_neighbors(
+    frame: &VideoFrame,
+    x0: usize,
+    y0: usize,
+    blk_idx: usize,
+) -> FourByFourNeighbors {
     let plane = &frame.buffer.planes()[0];
     let stride = plane.stride();
     let data = plane.data();
@@ -802,7 +1175,9 @@ fn read_4x4_neighbors(frame: &VideoFrame, x0: usize, y0: usize) -> FourByFourNei
         None
     };
 
-    let top_right = if y0 > 0 && x0 + 8 <= plane.row_bytes() {
+    // In 4x4 luma scan order, blocks 3, 7, 11, 13, 15 are decoded before their top-right neighbor.
+    let tr_available = !matches!(blk_idx, 3 | 7 | 11 | 13 | 15);
+    let top_right = if tr_available && y0 > 0 && x0 + 8 <= plane.row_bytes() {
         let mut buf = [0_u8; 4];
         let start = (y0 - 1) * stride + x0 + 4;
         buf.copy_from_slice(&data[start..start + 4]);

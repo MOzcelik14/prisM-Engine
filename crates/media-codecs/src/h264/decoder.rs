@@ -173,6 +173,7 @@ impl H264Decoder {
         } else {
             let slice_qp = 26 + pps.pic_init_qp_minus26 + slice.slice_qp_delta;
             let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
+            mb_ctx.chroma_qp_index_offset = pps.chroma_qp_index_offset;
             match slice.slice_type {
                 SliceType::I => {
                     for mb_idx in 0..total_mbs {
@@ -180,15 +181,16 @@ impl H264Decoder {
                     }
                 }
                 SliceType::P => {
-                    let ref_l0 = self.dpb.get_ref_l0(0).ok_or_else(|| {
-                        MediaError::InvalidData(
+                    if self.dpb.is_empty() {
+                        return Err(MediaError::InvalidData(
                             "P-slice requires a reference frame in DPB".to_owned(),
-                        )
-                    })?;
+                        ));
+                    }
                     decode_cavlc_p_slice(
                         &mut br,
                         &mut frame,
-                        &ref_l0.frame,
+                        &self.dpb,
+                        slice.num_ref_idx_l0_active_minus1,
                         &mut mb_ctx,
                         total_mbs,
                     )?;

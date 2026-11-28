@@ -53,6 +53,8 @@ pub struct SliceHeader {
     pub pic_order_cnt_lsb: Option<u32>,
     /// `slice_qp_delta` (`0` when parsed with header-only [`SliceHeader::parse`]).
     pub slice_qp_delta: i32,
+    /// `num_ref_idx_l0_active_minus1` (defaulting to PPS `num_ref_idx_l0_default_active_minus1`).
+    pub num_ref_idx_l0_active_minus1: u32,
 }
 
 impl SliceHeader {
@@ -109,6 +111,7 @@ impl SliceHeader {
             idr_pic_id,
             pic_order_cnt_lsb,
             slice_qp_delta: 0,
+            num_ref_idx_l0_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
         })
     }
 
@@ -132,6 +135,27 @@ impl SliceHeader {
         }
         if pps.redundant_pic_cnt_present_flag {
             let _redundant_pic_cnt = br.read_ue()?;
+        }
+
+        if matches!(hdr.slice_type, SliceType::P | SliceType::Sp | SliceType::B) {
+            let num_ref_idx_active_override_flag = br.read_bit()?;
+            if num_ref_idx_active_override_flag {
+                hdr.num_ref_idx_l0_active_minus1 = br.read_ue()?;
+                if hdr.slice_type == SliceType::B {
+                    let _l1 = br.read_ue()?;
+                }
+            }
+        }
+
+        // ref_pic_list_modification()
+        if !matches!(hdr.slice_type, SliceType::I | SliceType::Si) && br.read_bit()? {
+            loop {
+                let idc = br.read_ue()?;
+                if idc == 3 {
+                    break;
+                }
+                let _ = br.read_ue()?;
+            }
         }
 
         if nal_ref_idc != 0 {

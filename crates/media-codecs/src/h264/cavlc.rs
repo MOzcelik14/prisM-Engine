@@ -13,6 +13,7 @@ pub const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 1
 
 /// Decodes a 4x4 (or `max_num_coeff <= 16`) CAVLC residual block into `coeffs`
 /// in row-major order, returning `TotalCoeff`.
+#[allow(clippy::too_many_lines)]
 pub fn decode_cavlc_block(
     br: &mut BitReader<'_>,
     coeffs: &mut [i32; 16],
@@ -69,7 +70,7 @@ pub fn decode_cavlc_block(
             0
         };
 
-        let mut level_code = (level_prefix << suffix_length) + level_suffix;
+        let mut level_code = (level_prefix.min(15) << suffix_length) + level_suffix;
         if level_prefix >= 15 && suffix_length == 0 {
             level_code += 15;
         }
@@ -126,8 +127,12 @@ pub fn decode_cavlc_block(
                 "CAVLC scan index out of bounds".to_owned(),
             ));
         }
-        let offset = usize::from(max_num_coeff == 15);
-        coeffs[ZIGZAG_4X4[scan_idx + offset]] = level[i];
+        if max_num_coeff <= 4 {
+            coeffs[scan_idx] = level[i];
+        } else {
+            let offset = usize::from(max_num_coeff == 15);
+            coeffs[ZIGZAG_4X4[scan_idx + offset]] = level[i];
+        }
     }
 
     Ok(total_coeff)

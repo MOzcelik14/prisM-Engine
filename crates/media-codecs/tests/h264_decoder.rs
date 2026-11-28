@@ -272,9 +272,9 @@ fn dpb_deblock_inter_and_pslice_decode() {
 
     // P-slice (nal_unit_type=1, nal_ref_idc=2 -> 0x41):
     // first_mb=0(1:'1'), slice_type=0(1:'1'), pps_id=0(1:'1'), frame_num=1(4:'0001'),
-    // adaptive_ref_pic_marking_mode_flag=0(1:'0') -> 8 bits: 1110_0010 = 0xE2
-    // slice_qp_delta=0(1:'1'), mb_skip_run=1(3:'010') -> 0b1010_0000 = 0xA0
-    let p_nal = [0x41, 0xE2, 0xA0];
+    // num_ref_idx_override=0(1:'0') -> 0xE2
+    // ref_pic_mod_l0=0(1:'0'), adaptive_marking=0(1:'0'), slice_qp_delta=0(1:'1'), mb_skip_run=1(3:'010') -> 0x28
+    let p_nal = [0x41, 0xE2, 0x28];
 
     let mut idr_pkt_data = Vec::new();
     for nal in [&sps_nal[..], &pps_nal[..], &idr_nal[..]] {
