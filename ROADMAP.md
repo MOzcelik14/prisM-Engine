@@ -2,51 +2,72 @@
 
 # Roadmap
 
-This roadmap outlines the phased engineering milestones for **prisM. Engine**. Dates are intentionally omitted; progression is driven by correctness, test coverage, and architectural verification rather than arbitrary deadlines.
+This roadmap outlines the phased engineering milestones for **prisM. Engine**, prioritized around **triM.**'s migration needs (playback, frame-accurate scrubbing, A/V sync, and export) while keeping the engine completely application-agnostic. Dates are intentionally omitted; progression is gated by measurable exit criteria.
 
-## Phase 0 — Foundation (Current)
-- Cargo workspace setup (`media-core`, `media-io`, `media-container`, `media-video`, `media-audio`, `media-codecs`)
+## Phase 0 — Foundation (Complete)
+- Cargo workspace (`media-core`, `media-io`, `media-container`, `media-video`, `media-audio`, `media-codecs`)
 - Core types (`Packet`, `Frame`, `TimeBase`, `Timestamp`, `Stream`, `MediaInfo`, `MediaError`)
-- Bounded I/O abstractions and codec/container traits
-- Bilingual documentation and Architecture Decision Records (ADRs)
-- Linux CI (`rustfmt`, `clippy`, unit/integration/doc tests)
+- Bounded I/O abstractions and container/codec traits
+- Bilingual documentation and Linux CI
 
-## Phase 1 — Media I/O
-- Buffered streaming and non-seekable source support
-- Bitstream reader (`BitReader`) with Exp-Golomb (`ue(v)`, `se(v)`) support for video headers
-- Adversarial and truncated input test suites
+**Exit Criteria:** Workspace builds with `-D warnings`, Clippy pedantic passes, and all unit/integration/doc tests pass.
 
-## Phase 2 — Container Support
-- ISO BMFF (MP4/MOV) box parser (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`)
+## Phase 1 — Media I/O & Bitstream Parsing
+- Buffered streaming and non-seekable `MediaSource` support
+- Bitstream reader (`BitReader`) with Exp-Golomb (`ue(v)`, `se(v)`) support for H.264 SPS/PPS/slice headers
+- Adversarial, truncated, and overflow-boundary test suites
+
+**Exit Criteria:** `BitReader` passes 100% of Exp-Golomb and byte-alignment test vectors; malformed/truncated inputs return deterministic `MediaError` values with zero panics.
+
+## Phase 2 — Container Support (MP4/MOV Demuxing)
+- ISO BMFF box parser (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`)
 - Sample table indexing (`stts`, `stsc`, `stsz`, `stco`/`co64`, `ctts`, `stss`)
-- MP4/MOV demuxer implementing `media-container::Demuxer`
-- Keyframe-accurate container seeking
+- `Demuxer` implementation for MP4/MOV with SMPTE `timecode` metadata extraction
+- In-memory keyframe index and GOP-aware keyframe seeking (`SeekMode::KeyframeBefore`)
 
-## Phase 3 — Video Decoding
-- First codec target: **H.264/AVC 8-bit 4:2:0**
-- Annex-B / AVCC NAL unit parsing
-- SPS, PPS, and slice header decoding
-- CAVLC and CABAC entropy decoding
-- Intra/inter prediction, inverse transform, dequantization, and deblocking filter
-- Decoded Picture Buffer (DPB) and reference frame management
-- Reference output verification against external test vectors
+**Exit Criteria:** Probing and demuxing all MP4/MOV test assets matches reference packet counts, PTS/DTS values, and keyframe positions bit-for-bit; truncated/corrupted boxes fail gracefully without unbounded allocations.
 
-## Phase 4 — Audio Infrastructure
-- Audio packet framing and synchronization
-- Initial audio codec support (e.g., AAC / PCM / FLAC)
-- Sample format conversion and channel layout remapping
+## Phase 3 — Video Decoding & Color Conversion
+- **H.264/AVC 8-bit 4:2:0** native decoder (Annex-B / AVCC NAL units, SPS/PPS, CAVLC & CABAC, intra/inter prediction, transform/dequant, deblocking, DPB)
+- Frame-accurate seek helper (decode forward from preceding keyframe, discard pre-target frames)
+- `Yuv420p -> Rgba8` color conversion in `media-video` (BT.601 / BT.709, Limited / Full range)
+- Reusable decoder session lifecycle (`reset` across scrubbing)
 
-## Phase 5 — Encoding
-- Native encoder pipeline architecture (`media-codecs::Encoder`)
-- Container muxing implementation (`media-container::Muxer`)
-- Bitrate control and packetization
+**Exit Criteria:** Decoded `Yuv420p` frames match reference decoder output bit-exact (or PSNR/exactness threshold for any documented rounding) across all H.264 test clips; cold keyframe-to-target seek completes under 50 ms on 1080p intra/short-GOP test clips in release builds.
 
-## Phase 6 — Performance
-- SIMD acceleration (platform-aware paths)
-- Multithreaded frame/slice processing
-- Buffer pooling and zero-copy optimizations
+## Phase 4 — Audio Infrastructure & A/V Sync
+- Audio packet framing and sample-accurate PTS tracking
+- Initial audio codec support (`PCM` + `AAC` in MP4)
+- Sample format conversion & resampling (`F32 Planar -> I16 Interleaved` at `48 kHz` stereo)
+
+**Exit Criteria:** Decoded audio matches reference PCM within `<= 1 LSB` (or exact for integer PCM) and maintains zero-drift integer timestamp alignment with video streams over 60+ minute synthetic timeline tests.
+
+---
+
+## Milestone: `triM.` Playback & Scrubbing Migration Readiness
+Before enabling `prisM. Engine` behind `triM.`'s backend trait (strangler pattern):
+- MP4/MOV + H.264/AVC + AAC/PCM decode pipeline works end-to-end without spawning `ffmpeg`/`ffprobe`
+- Unsupported codecs/containers deterministically return `MediaError::UnsupportedCodec` / `UnsupportedFormat` so `triM.` falls back cleanly
+- Sustained scrubbing/playback soak test shows bounded RSS growth (no per-frame heap leak)
+- Multi-clip parallel decode verified under `Send + Sync`
+
+---
+
+## Phase 5 — Encoding & Muxing (Export Path)
+- Native `Encoder` pipeline (`H.264` + `AAC`) and `Muxer` implementation (`MP4`)
+- Bitrate/CRF control, cancellation hooks, and metadata preservation
+
+**Exit Criteria:** Exported MP4 files are playable and pass container/bitstream validation without errors; mid-export cancellation cleans up resources deterministically.
+
+## Phase 6 — Performance & Buffer Pooling
+- Frame buffer pooling (`FramePool` trait) and zero-copy GPU plane handoff
+- SIMD acceleration and multithreaded slice/frame processing
 - Automated benchmarks and regression tracking
 
-## Phase 7 — Application Integration
-- Integration with **triM** (video editing), **steM** (audio production), **beaM** (image processing), and other prisM Suite applications
-- Stable public engine facade and C/FFI API if required by downstream consumers
+**Exit Criteria:** Measurable throughput and memory-churn improvements over Phase 3/4 baselines tracked in CI/benchmarks.
+
+## Phase 7 — Full Application Integration
+- Full integration with **triM.** (playback, scrubbing, proxies/thumbnails/waveforms, export), **steM.**, and **beaM.**
+- Hardware-accelerated backends via `CodecRegistry` (and `media-ffi` where justified)
+
+**Exit Criteria:** **triM.** runs end-to-end editing workflows on supported formats with zero runtime FFmpeg dependency.

@@ -2,51 +2,72 @@
 
 # Yol Haritası
 
-Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini özetler. Gerçekçi olmayan tarihler bilinçli olarak eklenmemiştir; ilerleme keyfi teslim tarihlerine göre değil doğruluk, test kapsamı ve mimari sağlamlığa göre belirlenir.
+Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, motoru tamamen uygulamadan bağımsız tutarak **triM.**'in geçiş önceliklerine (oynatma, kare-hassas scrubbing, A/V senkronizasyonu ve dışa aktarım) göre sıralar. Tarihler bilinçli olarak eklenmemiştir; ilerleme ölçülebilir çıkış kriterlerine (exit criteria) bağlıdır.
 
-## Faz 0 — Temel Altyapı (Mevcut)
-- Cargo workspace kurulumu (`media-core`, `media-io`, `media-container`, `media-video`, `media-audio`, `media-codecs`)
+## Faz 0 — Temel Altyapı (Tamamlandı)
+- Cargo workspace (`media-core`, `media-io`, `media-container`, `media-video`, `media-audio`, `media-codecs`)
 - Temel tipler (`Packet`, `Frame`, `TimeBase`, `Timestamp`, `Stream`, `MediaInfo`, `MediaError`)
-- Sınırlı bellek tahsisli G/Ç soyutlamaları ve kodek/kapsayıcı arayüzleri
-- İki dilli dokümantasyon ve Mimari Karar Kayıtları (ADR)
-- Linux CI (`rustfmt`, `clippy`, birim/entegrasyon/dokümantasyon testleri)
+- Sınırlı bellek tahsisli G/Ç soyutlamaları ve kapsayıcı/kodek arayüzleri
+- İki dilli dokümantasyon ve Linux CI
 
-## Faz 1 — Medya G/Ç
-- Tamponlu akış (streaming) ve arama yapılamayan (non-seekable) kaynak desteği
-- Video başlıkları için Exp-Golomb (`ue(v)`, `se(v)`) destekli bit akışı okuyucusu (`BitReader`)
-- Bozuk ve kesilmiş (truncated) girdi test paketleri
+**Çıkış Kriteri:** Workspace `-D warnings` ile derlenir, Clippy pedantic geçer ve tüm birim/entegrasyon/dokümantasyon testleri başarılı olur.
 
-## Faz 2 — Kapsayıcı (Container) Desteği
-- ISO BMFF (MP4/MOV) kutu ayrıştırıcısı (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`)
+## Faz 1 — Medya G/Ç ve Bit Akışı Ayrıştırma
+- Tamponlu akış ve arama yapılamayan (non-seekable) `MediaSource` desteği
+- H.264 SPS/PPS/slice başlıkları için Exp-Golomb (`ue(v)`, `se(v)`) destekli bit akışı okuyucusu (`BitReader`)
+- Bozuk, kesilmiş ve taşma sınırındaki girdiler için test paketleri
+
+**Çıkış Kriteri:** `BitReader`, Exp-Golomb ve bayt hizalama test vektörlerinin %100'ünden geçer; bozuk/kesilmiş girdiler paniklemeden deterministik `MediaError` döndürür.
+
+## Faz 2 — Kapsayıcı Desteği (MP4/MOV Demuxing)
+- ISO BMFF kutu ayrıştırıcısı (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`)
 - Örnek tablosu indeksleme (`stts`, `stsc`, `stsz`, `stco`/`co64`, `ctts`, `stss`)
-- `media-container::Demuxer` arayüzünü uygulayan MP4/MOV demuxer
-- Keyframe tabanlı doğru kapsayıcı arama (seeking)
+- SMPTE `timecode` meta veri çıkarımı ile MP4/MOV `Demuxer` uygulaması
+- Bellek içi keyframe indeksi ve GOP-duyarlı keyframe arama (`SeekMode::KeyframeBefore`)
 
-## Faz 3 — Video Çözme (Decoding)
-- İlk kodek hedefi: **H.264/AVC 8-bit 4:2:0**
-- Annex-B / AVCC NAL birimi ayrıştırma
-- SPS, PPS ve slice başlığı çözme
-- CAVLC ve CABAC entropi çözme
-- Intra/inter tahmin (prediction), ters dönüşüm, ters nicemleme (dequantization) ve deblocking filtresi
-- Çözülmüş Resim Tamponu (DPB) ve referans çerçeve yönetimi
-- Harici test vektörlerine karşı referans çıktı doğrulaması
+**Çıkış Kriteri:** Tüm MP4/MOV test varlıklarının analizi ve ayrıştırılması referans paket sayılarını, PTS/DTS değerlerini ve keyframe konumlarını birebir eşler; kesilmiş/bozuk kutular sınırsız bellek tahsisi yapmadan hata döndürür.
 
-## Faz 4 — Ses Altyapısı
-- Ses paketi çerçeveleme ve senkronizasyon
-- İlk ses kodek desteği (ör. AAC / PCM / FLAC)
-- Örnek formatı dönüşümü ve kanal yerleşimi eşleme
+## Faz 3 — Video Çözme ve Renk Dönüşümü
+- **H.264/AVC 8-bit 4:2:0** yerel decoder (Annex-B / AVCC NAL birimleri, SPS/PPS, CAVLC & CABAC, intra/inter tahmin, dönüşüm/ters nicemleme, deblocking, DPB)
+- Kare-hassas arama yardımcısı (önceki keyframe'den ileri doğru çözme ve hedef öncesi kareleri atma)
+- `media-video` içinde `Yuv420p -> Rgba8` renk dönüşümü (BT.601 / BT.709, Limited / Full aralık)
+- Yeniden kullanılabilir decoder oturum yaşam döngüsü (scrubbing sırasında `reset`)
 
-## Faz 5 — Kodlama (Encoding)
-- Yerel kodlayıcı (encoder) boru hattı mimarisi (`media-codecs::Encoder`)
-- Kapsayıcı birleştirme (`media-container::Muxer`) uygulaması
-- Bit hızı kontrolü ve paketleme
+**Çıkış Kriteri:** Çözülen `Yuv420p` kareleri tüm H.264 test kliplerinde referans decoder çıktısıyla bit-birebir (veya belgelenmiş yuvarlama eşiği içinde) eşleşir; 1080p kısa-GOP test kliplerinde soğuk keyframe-hedef araması release derlemede 50 ms altında tamamlanır.
 
-## Faz 6 — Performans
-- SIMD hızlandırma (platforma duyarlı yollar)
-- Çok iş parçacıklı (multithreaded) çerçeve/slice işleme
-- Tampon havuzlama (buffer pooling) ve sıfır-kopya (zero-copy) iyileştirmeleri
-- Otomatik kıyaslamalar (benchmarks) ve gerileme takibi
+## Faz 4 — Ses Altyapısı ve A/V Senkronizasyonu
+- Ses paketi çerçeveleme ve örnek-hassas PTS takibi
+- İlk ses kodek desteği (`PCM` + MP4 içinde `AAC`)
+- Örnek formatı dönüşümü ve yeniden örnekleme (`F32 Planar -> 48 kHz stereo I16 Interleaved`)
 
-## Faz 7 — Uygulama Entegrasyonu
-- **triM** (video kurgu), **steM** (ses prodüksiyonu), **beaM** (görüntü işleme) ve diğer prisM Suite uygulamalarıyla entegrasyon
-- Alt seviye tüketiciler için gerekirse kararlı genel motor arayüzü ve C/FFI API
+**Çıkış Kriteri:** Çözülen ses referans PCM ile `<= 1 LSB` içinde (tam sayı PCM için birebir) eşleşir ve 60+ dakikalık sentetik zaman çizelgesi testlerinde video akışlarıyla sıfır sapmalı tam sayı zaman hizalamasını korur.
+
+---
+
+## Kilometre Taşı: `triM.` Oynatma ve Scrubbing Geçişine Hazırlık
+`prisM. Engine`'i `triM.`'in arka uç arayüzünün arkasına (strangler pattern) almadan önce:
+- MP4/MOV + H.264/AVC + AAC/PCM çözme boru hattı `ffmpeg`/`ffprobe` başlatmadan uçtan uca çalışır
+- Desteklenmeyen kodekler/kapsayıcılar deterministik olarak `MediaError::UnsupportedCodec` / `UnsupportedFormat` döndürerek `triM.`'in temiz fallback yapmasını sağlar
+- Uzun süreli scrubbing/oynatma testi sınırlı RSS büyümesi gösterir (kare başına bellek sızıntısı yok)
+- Çoklu klip paralel çözme `Send + Sync` altında doğrulanır
+
+---
+
+## Faz 5 — Kodlama ve Birleştirme (Dışa Aktarım Yolu)
+- Yerel `Encoder` boru hattı (`H.264` + `AAC`) ve `Muxer` uygulaması (`MP4`)
+- Bit hızı/CRF kontrolü, iptal kancaları ve meta veri koruma
+
+**Çıkış Kriteri:** Dışa aktarılan MP4 dosyaları oynatılabilir ve kapsayıcı/bit akışı doğrulamasından hatasız geçer; dışa aktarım ortasında iptal kaynakları deterministik olarak temizler.
+
+## Faz 6 — Performans ve Tampon Havuzlama
+- Çerçeve tampon havuzlama (`FramePool` arayüzü) ve sıfır-kopya GPU düzlem aktarımı
+- SIMD hızlandırma ve çok iş parçacıklı slice/çerçeve işleme
+- Otomatik kıyaslamalar ve gerileme takibi
+
+**Çıkış Kriteri:** Faz 3/4 temel ölçütlerine göre ölçülebilir hız ve bellek tahsisi iyileşmesi sağlanır.
+
+## Faz 7 — Tam Uygulama Entegrasyonu
+- **triM.** (oynatma, scrubbing, proxy/küçük resim/dalga formu, dışa aktarım), **steM.** ve **beaM.** ile tam entegrasyon
+- `CodecRegistry` (ve gerekçelendirildiğinde `media-ffi`) üzerinden donanım hızlandırmalı arka uçlar
+
+**Çıkış Kriteri:** **triM.** desteklenen formatlarda sıfır çalışma zamanı FFmpeg bağımlılığı ile uçtan uca kurgu iş akışlarını çalıştırır.
