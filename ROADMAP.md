@@ -19,7 +19,7 @@ This roadmap outlines the phased engineering milestones for **prisM. Engine**, p
 
 **Exit Criteria:** `BitReader` passes 100% of Exp-Golomb and byte-alignment test vectors; malformed/truncated inputs return deterministic `MediaError` values with zero panics.
 
-## Phase 2 — Container Support (MP4/MOV Demuxing)
+## Phase 2 — Container Support (MP4/MOV Demuxing — Complete)
 - ISO BMFF box parser (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`)
 - Sample table indexing (`stts`, `stsc`, `stsz`, `stco`/`co64`, `ctts`, `stss`)
 - `Demuxer` implementation for MP4/MOV with SMPTE `timecode` metadata extraction

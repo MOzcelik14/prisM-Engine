@@ -44,7 +44,7 @@ For a detailed technical breakdown, see [ARCHITECTURE.md](ARCHITECTURE.md).
 | :--- | :--- | :--- |
 | `media-core` | Core types (`Packet`, `Frame`, `TimeBase`, `Timestamp`, `Stream`, `MediaInfo`, `MediaError`) | Phase 0 implemented |
 | `media-io` | I/O traits, readers, and bitstream parser (`MediaSource`, `FileSource`, `MemorySource`, `StreamSource`, `ByteReader`, `BitReader`) | Phase 1 implemented |
-| `media-container` | Container interfaces (`Demuxer`, `Muxer`, `ProbeResult`) | Phase 0 interfaces |
+| `media-container` | Container interfaces and MP4/MOV demuxer (`Demuxer`, `Muxer`, `ProbeResult`, `Mp4Demuxer`, `probe_mp4`) | Phase 2 implemented |
 | `media-video` | Video buffers and formats (`VideoFrame`, `Plane`, `PixelFormat`, `ColorSpace`) | Phase 0 implemented |
 | `media-audio` | Audio buffers and formats (`AudioFrame`, `AudioBuffer`, `SampleFormat`, `ChannelLayout`) | Phase 0 implemented |
 | `media-codecs` | Codec traits and registry (`Decoder`, `Encoder`, `CodecRegistry`) | Phase 0 interfaces |

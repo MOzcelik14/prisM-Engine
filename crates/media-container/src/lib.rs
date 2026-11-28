@@ -4,9 +4,11 @@
 //! demuxers produce compressed [`media_core::Packet`] values without decoding.
 
 pub mod demuxer;
+pub mod mp4;
 pub mod muxer;
 pub mod probe;
 
 pub use demuxer::{Demuxer, SeekMode};
+pub use mp4::Mp4Demuxer;
 pub use muxer::Muxer;
-pub use probe::{ProbeConfidence, ProbeResult};
+pub use probe::{ProbeConfidence, ProbeResult, probe_mp4};

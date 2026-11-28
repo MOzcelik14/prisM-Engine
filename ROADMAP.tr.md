@@ -19,7 +19,7 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 **Çıkış Kriteri:** `BitReader`, Exp-Golomb ve bayt hizalama test vektörlerinin %100'ünden geçer; bozuk/kesilmiş girdiler paniklemeden deterministik `MediaError` döndürür.
 
-## Faz 2 — Kapsayıcı Desteği (MP4/MOV Demuxing)
+## Faz 2 — Kapsayıcı Desteği (MP4/MOV Demuxing — Tamamlandı)
 - ISO BMFF kutu ayrıştırıcısı (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`)
 - Örnek tablosu indeksleme (`stts`, `stsc`, `stsz`, `stco`/`co64`, `ctts`, `stss`)
 - SMPTE `timecode` meta veri çıkarımı ile MP4/MOV `Demuxer` uygulaması
