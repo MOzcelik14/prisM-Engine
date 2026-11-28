@@ -8,6 +8,7 @@ use media_video::{PixelFormat, VideoFrame};
 
 use crate::decoder::{DecodedFrame, Decoder};
 use crate::h264::cabac::CabacDecoder;
+use crate::h264::macroblock::{MacroblockContext, decode_cavlc_i_macroblock};
 use crate::h264::nal::{
     AvccConfig, NalUnitHeader, NalUnitType, remove_emulation_prevention_bytes, split_annex_b_nalus,
     split_avcc_nalus,
@@ -95,13 +96,12 @@ impl H264Decoder {
     fn decode_idr_slice(
         &self,
         nal_payload: &[u8],
-        unit_type: NalUnitType,
+        hdr: NalUnitHeader,
         packet: &Packet,
     ) -> Result<VideoFrame> {
         let rbsp = remove_emulation_prevention_bytes(nal_payload);
         let mut br = BitReader::new(&rbsp);
 
-        // Peek pps_id after first_mb_in_slice and slice_type
         let pps = self.pps.values().next().ok_or_else(|| {
             MediaError::InvalidData("missing active PPS for H.264 slice".to_owned())
         })?;
@@ -109,7 +109,7 @@ impl H264Decoder {
             MediaError::InvalidData(format!("missing SPS {} referenced by PPS", pps.sps_id))
         })?;
 
-        let slice = SliceHeader::parse(&mut br, unit_type, sps, pps)?;
+        let slice = SliceHeader::parse_full(&mut br, hdr.unit_type, hdr.nal_ref_idc, sps, pps)?;
         if slice.slice_type != SliceType::I {
             return Err(MediaError::UnsupportedFormat(format!(
                 "H.264 slice type {:?} decoding is not yet implemented",
@@ -145,30 +145,15 @@ impl H264Decoder {
         if pps.cabac {
             decode_ipcm_cabac(&mut br, &mut frame, mb_w, total_mbs)?;
         } else {
-            decode_ipcm_cavlc(&mut br, &mut frame, mb_w, total_mbs)?;
+            let slice_qp = 26 + pps.pic_init_qp_minus26 + slice.slice_qp_delta;
+            let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
+            for mb_idx in 0..total_mbs {
+                decode_cavlc_i_macroblock(&mut br, &mut frame, &mut mb_ctx, mb_idx)?;
+            }
         }
 
         Ok(frame)
     }
-}
-
-fn decode_ipcm_cavlc(
-    br: &mut BitReader<'_>,
-    frame: &mut VideoFrame,
-    mb_w: usize,
-    total_mbs: usize,
-) -> Result<()> {
-    for mb_idx in 0..total_mbs {
-        let mb_type = br.read_ue()?;
-        if mb_type != 25 {
-            return Err(MediaError::UnsupportedFormat(format!(
-                "CAVLC I-slice mb_type {mb_type} reconstruction not yet implemented (only I_PCM=25)"
-            )));
-        }
-        let raw = br.read_aligned_bytes(384)?;
-        write_ipcm_macroblock(frame, mb_idx, mb_w, raw);
-    }
-    Ok(())
 }
 
 fn decode_ipcm_cabac(
@@ -250,7 +235,7 @@ impl Decoder for H264Decoder {
             match hdr.unit_type {
                 NalUnitType::Sps | NalUnitType::Pps => self.ingest_nal(nal)?,
                 NalUnitType::SliceIdr => {
-                    let frame = self.decode_idr_slice(&nal[1..], hdr.unit_type, packet)?;
+                    let frame = self.decode_idr_slice(&nal[1..], hdr, packet)?;
                     self.pending_frames.push_back(frame);
                 }
                 NalUnitType::SliceNonIdr => {

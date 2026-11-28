@@ -115,8 +115,9 @@ fn h264_decoder_decodes_ipcm_idr_frame_end_to_end() {
 
     // IDR Slice RBSP (CAVLC, I_PCM mb_type=25):
     // first_mb=0(1:'1'), slice_type=7(7:'0001000'), pps_id=0(1:'1'), frame_num=0(4:'0000'),
-    // idr_pic_id=0(1:'1'), mb_type=25(9:'000011010'), align(0) -> 24 bits: 0x88, 0x84, 0x34
-    let mut idr_nal = vec![0x65, 0x88, 0x84, 0x34];
+    // idr_pic_id=0(1:'1'), no_output=0(1:'0'), long_term=0(1:'0'), slice_qp_delta=0(1:'1'),
+    // mb_type=25(9:'000011010'), align(000000) -> 0x88, 0x84, 0x86, 0x80
+    let mut idr_nal = vec![0x65, 0x88, 0x84, 0x86, 0x80];
     idr_nal.extend(std::iter::repeat_n(235_u8, 256)); // Y = 235 (limited white)
     idr_nal.extend(std::iter::repeat_n(128_u8, 128)); // U = 128, V = 128
 
@@ -147,4 +148,74 @@ fn h264_decoder_decodes_ipcm_idr_frame_end_to_end() {
         decoder.receive_frame(),
         Err(MediaError::EndOfStream)
     ));
+}
+
+#[test]
+fn h264_decoder_decodes_cavlc_i16x16_and_i4x4_frames() {
+    let mut registry = CodecRegistry::new();
+    register_builtin_decoders(&mut registry);
+
+    let sps_nal = [0x67, 0x42, 0x00, 0x1E, 0xDD, 0xC4];
+    let pps_nal = [0x68, 0xCE, 0x38, 0x80];
+
+    // 1) I_16x16 DC (mb_type=3 -> '00100'), chroma=DC('1'), qp_delta=0('1'), dc_coeff_token=0('1')
+    // Header prefix (17 bits): 1000_1000, 1000_0100, 1... -> + 00100 + 1 + 1 + 1 = 25 bits
+    // Byte 2: 1 00100 1 1 = 0x93; Byte 3: 1 0000000 = 0x80
+    let mut stream_16x16 = Vec::new();
+    for nal in [
+        &sps_nal[..],
+        &pps_nal[..],
+        &[0x65, 0x88, 0x84, 0x93, 0x80][..],
+    ] {
+        stream_16x16.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        stream_16x16.extend_from_slice(nal);
+    }
+
+    let mut dec = registry
+        .create_decoder(&CodecParameters::new(CodecId::H264))
+        .unwrap();
+    dec.send_packet(&Packet::new(StreamId(1), stream_16x16, TimeBase::MPEG_TS))
+        .unwrap();
+    let DecodedFrame::Video(f16) = dec.receive_frame().unwrap() else {
+        panic!("expected video frame");
+    };
+    assert!(
+        f16.buffer
+            .plane(0)
+            .unwrap()
+            .data()
+            .iter()
+            .all(|&p| p == 128)
+    );
+    assert!(
+        f16.buffer
+            .plane(1)
+            .unwrap()
+            .data()
+            .iter()
+            .all(|&p| p == 128)
+    );
+
+    // 2) I_4x4 (mb_type=0 -> '1'), 16x prev_intra4x4_pred_mode=1 ('1'x16), chroma=DC('1'), cbp=0('00100' -> idx 3 in INTRA_4X4_CBP_MAP)
+    // Header prefix (17 bits): 1000_1000, 1000_0100, 1 | mb_type(1) | 16x(1) | chroma(1) | cbp=3(00100)
+    // 17 + 1 + 16 + 1 + 5 = 40 bits (5 bytes exact!):
+    // Byte 2: 1 1 111111 = 0xFF
+    // Byte 3: 11111111 = 0xFF
+    // Byte 4: 11 1 00100 = 0xE4
+    let mut stream_4x4 = Vec::new();
+    for nal in [
+        &sps_nal[..],
+        &pps_nal[..],
+        &[0x65, 0x88, 0x84, 0xFF, 0xFF, 0xE4][..],
+    ] {
+        stream_4x4.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        stream_4x4.extend_from_slice(nal);
+    }
+    dec.reset();
+    dec.send_packet(&Packet::new(StreamId(1), stream_4x4, TimeBase::MPEG_TS))
+        .unwrap();
+    let DecodedFrame::Video(f4) = dec.receive_frame().unwrap() else {
+        panic!("expected video frame");
+    };
+    assert!(f4.buffer.plane(0).unwrap().data().iter().all(|&p| p == 128));
 }

@@ -4,6 +4,7 @@ pub mod cabac;
 pub mod cavlc;
 pub mod decoder;
 pub mod intra;
+pub mod macroblock;
 pub mod nal;
 pub mod pps;
 pub mod slice;

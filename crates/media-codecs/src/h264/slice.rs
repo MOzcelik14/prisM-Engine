@@ -51,6 +51,8 @@ pub struct SliceHeader {
     pub idr_pic_id: Option<u32>,
     /// `pic_order_cnt_lsb` (present when `pic_order_cnt_type == 0`).
     pub pic_order_cnt_lsb: Option<u32>,
+    /// `slice_qp_delta` (`0` when parsed with header-only [`SliceHeader::parse`]).
+    pub slice_qp_delta: i32,
 }
 
 impl SliceHeader {
@@ -106,6 +108,69 @@ impl SliceHeader {
             frame_num,
             idr_pic_id,
             pic_order_cnt_lsb,
+            slice_qp_delta: 0,
         })
+    }
+
+    /// Parses the complete slice header including `dec_ref_pic_marking`, `slice_qp_delta`,
+    /// and deblocking filter parameters so macroblock decoding can begin immediately.
+    pub fn parse_full(
+        br: &mut BitReader<'_>,
+        unit_type: NalUnitType,
+        nal_ref_idc: u8,
+        sps: &SequenceParameterSet,
+        pps: &PictureParameterSet,
+    ) -> Result<Self> {
+        let mut hdr = Self::parse(br, unit_type, sps, pps)?;
+
+        if sps.pic_order_cnt_type == 0 && pps.pic_order_present_flag {
+            let _delta_pic_order_cnt_bottom = br.read_se()?;
+        }
+        if sps.pic_order_cnt_type == 1 && pps.pic_order_present_flag {
+            let _delta_poc_0 = br.read_se()?;
+            let _delta_poc_1 = br.read_se()?;
+        }
+        if pps.redundant_pic_cnt_present_flag {
+            let _redundant_pic_cnt = br.read_ue()?;
+        }
+
+        if nal_ref_idc != 0 {
+            if unit_type == NalUnitType::SliceIdr {
+                let _no_output_of_prior_pics_flag = br.read_bit()?;
+                let _long_term_reference_flag = br.read_bit()?;
+            } else if br.read_bit()? {
+                // adaptive_ref_pic_marking_mode_flag == 1
+                loop {
+                    let op = br.read_ue()?;
+                    if op == 0 {
+                        break;
+                    }
+                    if matches!(op, 1 | 3) {
+                        let _ = br.read_ue()?;
+                    }
+                    if op == 2 {
+                        let _ = br.read_ue()?;
+                    }
+                    if op == 3 || op == 6 {
+                        let _ = br.read_ue()?;
+                    }
+                    if op == 4 {
+                        let _ = br.read_ue()?;
+                    }
+                }
+            }
+        }
+
+        hdr.slice_qp_delta = br.read_se()?;
+
+        if pps.deblocking_filter_control_present_flag {
+            let disable_dbf = br.read_ue()?;
+            if disable_dbf != 1 {
+                let _alpha = br.read_se()?;
+                let _beta = br.read_se()?;
+            }
+        }
+
+        Ok(hdr)
     }
 }
