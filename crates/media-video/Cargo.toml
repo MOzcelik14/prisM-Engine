@@ -1,0 +1,14 @@
+[package]
+name = "media-video"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Video frame, pixel format, color space, and plane buffer types for prisM. Engine."
+
+[dependencies]
+media-core = { path = "../media-core" }
+
+[lints]
+workspace = true

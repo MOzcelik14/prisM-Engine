@@ -1,0 +1,16 @@
+[package]
+name = "media-codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Decoder/encoder traits, codec capabilities, and codec registry for prisM. Engine."
+
+[dependencies]
+media-audio = { path = "../media-audio" }
+media-core = { path = "../media-core" }
+media-video = { path = "../media-video" }
+
+[lints]
+workspace = true

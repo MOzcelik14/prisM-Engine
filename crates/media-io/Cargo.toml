@@ -1,0 +1,14 @@
+[package]
+name = "media-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Media I/O traits, file/memory sources, and bounded byte-level readers for prisM. Engine."
+
+[dependencies]
+media-core = { path = "../media-core" }
+
+[lints]
+workspace = true

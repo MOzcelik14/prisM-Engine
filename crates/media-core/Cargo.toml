@@ -1,0 +1,11 @@
+[package]
+name = "media-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Foundational media types, timestamps, errors, and metadata for prisM. Engine."
+
+[lints]
+workspace = true

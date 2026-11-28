@@ -1,0 +1,15 @@
+[package]
+name = "media-container"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Container demuxing, muxing, and format probing interfaces for prisM. Engine."
+
+[dependencies]
+media-core = { path = "../media-core" }
+media-io = { path = "../media-io" }
+
+[lints]
+workspace = true

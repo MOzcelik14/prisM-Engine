@@ -1,0 +1,71 @@
+//! Codec capability metadata and dynamic codec registration.
+
+use media_core::{CodecId, CodecParameters, MediaError, Result};
+
+use crate::decoder::Decoder;
+
+/// Factory function that constructs a [`Decoder`] from [`CodecParameters`].
+pub type DecoderFactory = Box<dyn Fn(&CodecParameters) -> Result<Box<dyn Decoder>> + Send + Sync>;
+
+/// Capability flags for a registered codec implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CodecCapabilities {
+    /// Implementation supports decoding.
+    pub decode: bool,
+    /// Implementation supports encoding.
+    pub encode: bool,
+    /// Implementation uses platform hardware acceleration.
+    pub hardware_accelerated: bool,
+}
+
+/// Descriptive metadata for a registered codec backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodecDescriptor {
+    /// Codec identifier.
+    pub codec_id: CodecId,
+    /// Implementation name (e.g., `"prism-h264"`).
+    pub implementation_name: &'static str,
+    /// Supported capabilities.
+    pub capabilities: CodecCapabilities,
+}
+
+struct RegisteredDecoder {
+    descriptor: CodecDescriptor,
+    factory: DecoderFactory,
+}
+
+/// Registry of available decoder backends.
+#[derive(Default)]
+pub struct CodecRegistry {
+    decoders: Vec<RegisteredDecoder>,
+}
+
+impl CodecRegistry {
+    /// Creates an empty `CodecRegistry`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a decoder backend.
+    pub fn register_decoder(&mut self, descriptor: CodecDescriptor, factory: DecoderFactory) {
+        self.decoders.push(RegisteredDecoder {
+            descriptor,
+            factory,
+        });
+    }
+
+    /// Lists all registered decoder descriptors.
+    pub fn decoders(&self) -> impl Iterator<Item = &CodecDescriptor> {
+        self.decoders.iter().map(|entry| &entry.descriptor)
+    }
+
+    /// Creates a decoder for `params` using the first matching registered backend.
+    pub fn create_decoder(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
+        for entry in &self.decoders {
+            if entry.descriptor.codec_id == params.codec_id {
+                return (entry.factory)(params);
+            }
+        }
+        Err(MediaError::UnsupportedCodec(params.codec_id.clone()))
+    }
+}
