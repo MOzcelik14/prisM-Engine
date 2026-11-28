@@ -1,12 +1,22 @@
 //! H.264/AVC bitstream syntax, NAL unit parsing, and CABAC arithmetic decoding.
 
 pub mod cabac;
+pub mod cavlc;
+pub mod decoder;
+pub mod intra;
 pub mod nal;
 pub mod pps;
 pub mod slice;
 pub mod sps;
+pub mod transform;
 
 pub use cabac::{CabacDecoder, ContextModel};
+pub use cavlc::{ZIGZAG_4X4, decode_cavlc_block};
+pub use decoder::{H264Decoder, register_builtin_decoders};
+pub use intra::{
+    Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
+    predict_intra_4x4, predict_intra_8x8_chroma, predict_intra_16x16,
+};
 pub use nal::{
     AvccConfig, NalUnitHeader, NalUnitType, remove_emulation_prevention_bytes, split_annex_b_nalus,
     split_avcc_nalus,
@@ -14,3 +24,4 @@ pub use nal::{
 pub use pps::PictureParameterSet;
 pub use slice::{SliceHeader, SliceType};
 pub use sps::SequenceParameterSet;
+pub use transform::{dequant_4x4, hadamard_2x2, hadamard_4x4, idct_4x4};

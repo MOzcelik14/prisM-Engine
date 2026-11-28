@@ -1,0 +1,150 @@
+//! Integration tests for H.264 transforms, intra prediction, CAVLC, and `H264Decoder`.
+
+use media_codecs::h264::{
+    Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
+    decode_cavlc_block, dequant_4x4, hadamard_2x2, hadamard_4x4, idct_4x4, predict_intra_4x4,
+    predict_intra_8x8_chroma, predict_intra_16x16, register_builtin_decoders,
+};
+use media_codecs::{CodecRegistry, DecodedFrame};
+use media_core::{CodecId, CodecParameters, MediaError, Packet, StreamId, TimeBase};
+use media_io::BitReader;
+use media_video::{PixelFormat, yuv420p_to_rgba8};
+
+#[test]
+fn h264_transforms_and_dequant() {
+    // Constant DC block: all-equal spatial residual after idct_4x4
+    let mut block = [0_i32; 16];
+    block[0] = 64;
+    let mut out = [0_i32; 16];
+    idct_4x4(&block, &mut out);
+    assert!(out.iter().all(|&v| v == 1));
+
+    // Dequantization at QP=0 (scale=10 at (0,0), skip_dc=false)
+    let mut q = [1_i32; 16];
+    dequant_4x4(&mut q, 0, true);
+    assert_eq!(q[0], 1); // DC skipped
+    assert_eq!(q[1], 13); // mixed (0,1) at QP%6 == 0 -> 13
+    assert_eq!(q[5], 16); // odd/odd (1,1) at QP%6 == 0 -> 16
+
+    // 2x2 and 4x4 Hadamard
+    assert_eq!(hadamard_2x2(&[1, 1, 1, 1]), [4, 0, 0, 0]);
+    let mut dc16 = [0_i32; 16];
+    dc16[0] = 1;
+    assert_eq!(hadamard_4x4(&dc16), [1_i32; 16]);
+}
+
+#[test]
+fn intra_prediction_modes() {
+    let top16 = [10_u8; 16];
+    let left16 = [20_u8; 16];
+    let mut out16 = [0_u8; 256];
+    predict_intra_16x16(
+        Intra16x16Mode::Dc,
+        &Intra16x16Neighbors {
+            top: Some(&top16),
+            left: Some(&left16),
+            top_left: Some(15),
+        },
+        &mut out16,
+    );
+    assert!(out16.iter().all(|&v| v == 15));
+
+    let mut out4 = [0_u8; 16];
+    predict_intra_4x4(
+        Intra4x4Mode::Vertical,
+        &Intra4x4Neighbors {
+            top: Some(&[1, 2, 3, 4]),
+            top_right: None,
+            left: None,
+            top_left: None,
+        },
+        &mut out4,
+    );
+    assert_eq!(&out4[0..4], &[1, 2, 3, 4]);
+    assert_eq!(&out4[12..16], &[1, 2, 3, 4]);
+
+    let mut out_c = [0_u8; 64];
+    predict_intra_8x8_chroma(
+        IntraChromaMode::Horizontal,
+        None,
+        Some(&[42; 8]),
+        &mut out_c,
+    );
+    assert!(out_c.iter().all(|&v| v == 42));
+}
+
+#[test]
+fn cavlc_zero_block_and_single_trailing_one() {
+    // nC = 0: '1' -> TotalCoeff=0
+    let mut br = BitReader::new(&[0b1000_0000]);
+    let mut coeffs = [99_i32; 16];
+    let tc = decode_cavlc_block(&mut br, &mut coeffs, 16, 0).unwrap();
+    assert_eq!(tc, 0);
+    assert_eq!(coeffs, [0_i32; 16]);
+
+    // nC = 0: '01' (tc=1, t1=1), sign=0 (+1), total_zeros='1' (0 zeros) -> coeff[0] = +1
+    let mut br2 = BitReader::new(&[0b0101_0000]);
+    let tc2 = decode_cavlc_block(&mut br2, &mut coeffs, 16, 0).unwrap();
+    assert_eq!(tc2, 1);
+    assert_eq!(coeffs[0], 1);
+}
+
+#[test]
+fn h264_decoder_decodes_ipcm_idr_frame_end_to_end() {
+    let mut registry = CodecRegistry::new();
+    register_builtin_decoders(&mut registry);
+    assert!(registry.supports_decoder(&CodecId::H264));
+
+    let params = CodecParameters::new(CodecId::H264);
+    let mut decoder = registry.create_decoder(&params).unwrap();
+
+    // Minimal 16x16 Baseline SPS (profile=66, level=30, 1x1 MB, no crop, frame_mbs_only=1)
+    // Bytes: 67 42 00 1E | 8D 8D 40 50 1E D0 0F 08 84 6A (standard 16x16 Baseline SPS)
+    // Let's build exact bit-packed SPS & PPS & CAVLC I_PCM IDR slice!
+    // SPS RBSP: profile=66(8), flags=0(8), level=30(8), id=0(1:'1'), log2_max_fn=0(1:'1'),
+    // poc_type=2(3:'011'), max_ref=0(1:'1'), gaps=0(1), w_mbs=0(1:'1'), h_mbs=0(1:'1'),
+    // frame_mbs_only=1(1), direct_8x8=0(1), crop=0(1), vui=0(1)
+    // Bits: 01000010 00000000 00011110 | 1 1 011 1 0 1 1 1 0 0 0 | pad: 100
+    // Byte 3: 1101_1101 = 0xDD; Byte 4: 1100_0100 = 0xC4
+    let sps_nal = [0x67, 0x42, 0x00, 0x1E, 0xDD, 0xC4];
+
+    // PPS RBSP: id=0(1), sps_id=0(1), cabac=0(1), pic_order=0(1), slice_groups=0(1),
+    // l0=0(1), l1=0(1), wp=0(1), wbp=00(2), qp=0(1), qs=0(1), cqp=0(1), dbf=0(1), cip=0(1), rpic=0(1)
+    // 16 bits: 1100_1110 0011_1000 = 0xCE, 0x38 (+ rbsp_trailing 0x80)
+    let pps_nal = [0x68, 0xCE, 0x38, 0x80];
+
+    // IDR Slice RBSP (CAVLC, I_PCM mb_type=25):
+    // first_mb=0(1:'1'), slice_type=7(7:'0001000'), pps_id=0(1:'1'), frame_num=0(4:'0000'),
+    // idr_pic_id=0(1:'1'), mb_type=25(9:'000011010'), align(0) -> 24 bits: 0x88, 0x84, 0x34
+    let mut idr_nal = vec![0x65, 0x88, 0x84, 0x34];
+    idr_nal.extend(std::iter::repeat_n(235_u8, 256)); // Y = 235 (limited white)
+    idr_nal.extend(std::iter::repeat_n(128_u8, 128)); // U = 128, V = 128
+
+    let mut annex_b = Vec::new();
+    for nal in [&sps_nal[..], &pps_nal[..], &idr_nal[..]] {
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        annex_b.extend_from_slice(nal);
+    }
+
+    let pkt = Packet::new(StreamId(1), annex_b, TimeBase::MPEG_TS);
+    decoder.send_packet(&pkt).unwrap();
+
+    let DecodedFrame::Video(frame) = decoder.receive_frame().unwrap() else {
+        panic!("expected video frame");
+    };
+    assert_eq!(frame.width, 16);
+    assert_eq!(frame.height, 16);
+    assert_eq!(frame.format, PixelFormat::Yuv420p);
+
+    let rgba = yuv420p_to_rgba8(&frame).unwrap();
+    assert_eq!(
+        &rgba.buffer.plane(0).unwrap().row(0).unwrap()[0..4],
+        &[255, 255, 255, 255]
+    );
+
+    decoder.flush().unwrap();
+    assert!(matches!(
+        decoder.receive_frame(),
+        Err(MediaError::EndOfStream)
+    ));
+}
