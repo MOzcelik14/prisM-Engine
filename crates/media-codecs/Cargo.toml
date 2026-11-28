@@ -11,6 +11,7 @@ description = "Decoder/encoder traits, codec capabilities, and codec registry fo
 [dependencies]
 media-audio = { path = "../media-audio" }
 media-core = { path = "../media-core" }
+media-io = { path = "../media-io" }
 media-video = { path = "../media-video" }
 
 [lints]

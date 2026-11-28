@@ -1,0 +1,111 @@
+//! H.264 Slice Header parser (ITU-T H.264 §7.3.3).
+
+use media_core::{MediaError, Result};
+use media_io::BitReader;
+
+use crate::h264::nal::NalUnitType;
+use crate::h264::pps::PictureParameterSet;
+use crate::h264::sps::SequenceParameterSet;
+
+/// Coded slice type (ITU-T H.264 Table 7-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SliceType {
+    /// P slice (predictive).
+    P,
+    /// B slice (bi-predictive).
+    B,
+    /// I slice (intra).
+    I,
+    /// SP slice (switching P).
+    Sp,
+    /// SI slice (switching I).
+    Si,
+}
+
+impl SliceType {
+    /// Parses `slice_type` (`0..=9`).
+    pub fn from_raw(raw: u32) -> Result<Self> {
+        match raw % 5 {
+            0 => Ok(Self::P),
+            1 => Ok(Self::B),
+            2 => Ok(Self::I),
+            3 => Ok(Self::Sp),
+            4 => Ok(Self::Si),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Parsed H.264 slice header prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceHeader {
+    /// `first_mb_in_slice`.
+    pub first_mb_in_slice: u32,
+    /// Slice coding type.
+    pub slice_type: SliceType,
+    /// `pic_parameter_set_id`.
+    pub pps_id: u32,
+    /// `frame_num`.
+    pub frame_num: u32,
+    /// `idr_pic_id` (present for IDR slices).
+    pub idr_pic_id: Option<u32>,
+    /// `pic_order_cnt_lsb` (present when `pic_order_cnt_type == 0`).
+    pub pic_order_cnt_lsb: Option<u32>,
+}
+
+impl SliceHeader {
+    /// Parses the leading fields of a slice header from an unescaped RBSP `BitReader`.
+    pub fn parse(
+        br: &mut BitReader<'_>,
+        unit_type: NalUnitType,
+        sps: &SequenceParameterSet,
+        pps: &PictureParameterSet,
+    ) -> Result<Self> {
+        let first_mb_in_slice = br.read_ue()?;
+        let raw_slice_type = br.read_ue()?;
+        if raw_slice_type > 9 {
+            return Err(MediaError::InvalidData(format!(
+                "invalid H.264 slice_type {raw_slice_type}"
+            )));
+        }
+        let slice_type = SliceType::from_raw(raw_slice_type)?;
+        let pps_id = br.read_ue()?;
+        if pps_id != pps.id {
+            return Err(MediaError::InvalidData(format!(
+                "slice pps_id {pps_id} does not match active PPS {}",
+                pps.id
+            )));
+        }
+
+        let frame_num_bits = u8::try_from(sps.log2_max_frame_num_minus4 + 4)
+            .map_err(|_| MediaError::InvalidData("frame_num_bits overflow".to_owned()))?;
+        let frame_num = br.read_bits(frame_num_bits)?;
+
+        if !sps.frame_mbs_only_flag && br.read_bit()? {
+            let _bottom_field_flag = br.read_bit()?;
+        }
+
+        let idr_pic_id = if unit_type == NalUnitType::SliceIdr {
+            Some(br.read_ue()?)
+        } else {
+            None
+        };
+
+        let pic_order_cnt_lsb = if sps.pic_order_cnt_type == 0 {
+            let poc_bits = u8::try_from(sps.log2_max_pic_order_cnt_lsb_minus4 + 4)
+                .map_err(|_| MediaError::InvalidData("poc_bits overflow".to_owned()))?;
+            Some(br.read_bits(poc_bits)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            first_mb_in_slice,
+            slice_type,
+            pps_id,
+            frame_num,
+            idr_pic_id,
+            pic_order_cnt_lsb,
+        })
+    }
+}

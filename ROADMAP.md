@@ -27,11 +27,12 @@ This roadmap outlines the phased engineering milestones for **prisM. Engine**, p
 
 **Exit Criteria:** Probing and demuxing all MP4/MOV test assets matches reference packet counts, PTS/DTS values, and keyframe positions bit-for-bit; truncated/corrupted boxes fail gracefully without unbounded allocations.
 
-## Phase 3 — Video Decoding & Color Conversion
-- **H.264/AVC 8-bit 4:2:0** native decoder (Annex-B / AVCC NAL units, SPS/PPS, CAVLC & CABAC, intra/inter prediction, transform/dequant, deblocking, DPB)
-- Frame-accurate seek helper (decode forward from preceding keyframe, discard pre-target frames)
-- `Yuv420p -> Rgba8` color conversion in `media-video` (BT.601 / BT.709, Limited / Full range)
-- Reusable decoder session lifecycle (`reset` across scrubbing)
+## Phase 3 — Video Decoding & Color Conversion (In Progress)
+- [x] `Yuv420p -> Rgba8` color conversion in `media-video` (BT.601 / BT.709, Limited / Full range)
+- [x] H.264/AVC NAL, RBSP, AVCC (`avcC`), Annex-B, SPS, PPS, SliceHeader, and CABAC arithmetic decoder
+- [ ] **H.264/AVC 8-bit 4:2:0** macroblock reconstruction (CAVLC, intra/inter prediction, transform/dequant, deblocking, DPB)
+- [ ] Frame-accurate seek helper (decode forward from preceding keyframe, discard pre-target frames)
+- [ ] Reusable decoder session lifecycle (`reset` across scrubbing)
 
 **Exit Criteria:** Decoded `Yuv420p` frames match reference decoder output bit-exact (or PSNR/exactness threshold for any documented rounding) across all H.264 test clips; cold keyframe-to-target seek completes under 50 ms on 1080p intra/short-GOP test clips in release builds.
 
