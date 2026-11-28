@@ -1,0 +1,20 @@
+[package]
+name = "media-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "High-level media session, frame-accurate seeking, and cancellation facade for prisM. Engine."
+
+[dependencies]
+media-audio = { path = "../media-audio" }
+media-codecs = { path = "../media-codecs" }
+media-container = { path = "../media-container" }
+media-core = { path = "../media-core" }
+media-io = { path = "../media-io" }
+media-video = { path = "../media-video" }
+
+[lints]
+workspace = true

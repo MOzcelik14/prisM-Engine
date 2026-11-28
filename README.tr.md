@@ -44,6 +44,7 @@ Ayrıntılı teknik açıklamalar için [ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)
 | :--- | :--- | :--- |
 | `media-core` | Temel tipler (`Packet`, `Frame`, `TimeBase`, `Timestamp`, `Stream`, `MediaInfo`, `MediaError`) | Faz 0 tamamlandı |
 | `media-io` | G/Ç arayüzleri, okuyucular ve bit akışı ayrıştırıcı (`MediaSource`, `FileSource`, `MemorySource`, `StreamSource`, `ByteReader`, `BitReader`) | Faz 1 tamamlandı |
+| `media-engine` | Üst seviye oturum arayüzü (`MediaSession`, kare-hassas arama, `CancellationToken`) | Faz 4 tamamlandı |
 | `media-container` | Kapsayıcı arayüzleri ve MP4/MOV demuxer (`Demuxer`, `Muxer`, `ProbeResult`, `Mp4Demuxer`, `probe_mp4`) | Faz 2 tamamlandı |
 | `media-video` | Video tamponları ve formatları (`VideoFrame`, `Plane`, `PixelFormat`, `ColorSpace`) | Faz 0 tamamlandı |
 | `media-audio` | Ses tamponları ve formatları (`AudioFrame`, `AudioBuffer`, `SampleFormat`, `ChannelLayout`) | Faz 0 tamamlandı |

@@ -7,6 +7,7 @@ members = [
     "crates/media-video",
     "crates/media-audio",
     "crates/media-codecs",
+    "crates/media-engine",
 ]
 
 [workspace.package]
