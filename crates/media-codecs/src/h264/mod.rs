@@ -2,7 +2,10 @@
 
 pub mod cabac;
 pub mod cavlc;
+pub mod deblock;
 pub mod decoder;
+pub mod dpb;
+pub mod inter;
 pub mod intra;
 pub mod macroblock;
 pub mod nal;
@@ -13,7 +16,10 @@ pub mod transform;
 
 pub use cabac::{CabacDecoder, ContextModel};
 pub use cavlc::{ZIGZAG_4X4, decode_cavlc_block};
+pub use deblock::deblock_frame;
 pub use decoder::{H264Decoder, register_builtin_decoders};
+pub use dpb::{DecodedPictureBuffer, ReferenceFrame};
+pub use inter::{mc_chroma_block, mc_luma_block};
 pub use intra::{
     Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
     predict_intra_4x4, predict_intra_8x8_chroma, predict_intra_16x16,

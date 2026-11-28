@@ -30,9 +30,9 @@ This roadmap outlines the phased engineering milestones for **prisM. Engine**, p
 ## Phase 3 — Video Decoding & Color Conversion (In Progress)
 - [x] `Yuv420p -> Rgba8` color conversion in `media-video` (BT.601 / BT.709, Limited / Full range)
 - [x] H.264/AVC NAL, RBSP, AVCC (`avcC`), Annex-B, SPS, PPS, SliceHeader, and CABAC arithmetic decoder
-- [ ] **H.264/AVC 8-bit 4:2:0** macroblock reconstruction (CAVLC, intra/inter prediction, transform/dequant, deblocking, DPB)
-- [ ] Frame-accurate seek helper (decode forward from preceding keyframe, discard pre-target frames)
-- [ ] Reusable decoder session lifecycle (`reset` across scrubbing)
+- [x] **H.264/AVC 8-bit 4:2:0** macroblock reconstruction (`I_PCM`, `I_16x16`, `I_4x4`, `P_Skip`, `P_L0_16x16`, quarter-pel motion compensation, in-loop deblocking, and DPB)
+- [x] Frame-accurate seek helper (`MediaSession::seek_frame_accurate` in `media-engine`)
+- [x] Reusable decoder session lifecycle (`reset` across scrubbing)
 
 **Exit Criteria:** Decoded `Yuv420p` frames match reference decoder output bit-exact (or PSNR/exactness threshold for any documented rounding) across all H.264 test clips; cold keyframe-to-target seek completes under 50 ms on 1080p intra/short-GOP test clips in release builds.
 

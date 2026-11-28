@@ -30,9 +30,9 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 ## Faz 3 — Video Çözme ve Renk Dönüşümü (Devam Ediyor)
 - [x] `media-video` içinde `Yuv420p -> Rgba8` renk dönüşümü (BT.601 / BT.709, Limited / Full aralık)
 - [x] H.264/AVC NAL, RBSP, AVCC (`avcC`), Annex-B, SPS, PPS, SliceHeader ve CABAC aritmetik çözücü
-- [ ] **H.264/AVC 8-bit 4:2:0** makroblok yeniden yapılandırma (CAVLC, intra/inter tahmin, dönüşüm/ters nicemleme, deblocking, DPB)
-- [ ] Kare-hassas arama yardımcısı (önceki keyframe'den ileri doğru çözme ve hedef öncesi kareleri atma)
-- [ ] Yeniden kullanılabilir decoder oturum yaşam döngüsü (scrubbing sırasında `reset`)
+- [x] **H.264/AVC 8-bit 4:2:0** makroblok yeniden yapılandırma (`I_PCM`, `I_16x16`, `I_4x4`, `P_Skip`, `P_L0_16x16`, çeyrek-piksel hareket dengeleme, deblocking filtresi ve DPB)
+- [x] Kare-hassas arama yardımcısı (`media-engine` içinde `MediaSession::seek_frame_accurate`)
+- [x] Yeniden kullanılabilir decoder oturum yaşam döngüsü (scrubbing sırasında `reset`)
 
 **Çıkış Kriteri:** Çözülen `Yuv420p` kareleri tüm H.264 test kliplerinde referans decoder çıktısıyla bit-birebir (veya belgelenmiş yuvarlama eşiği içinde) eşleşir; 1080p kısa-GOP test kliplerinde soğuk keyframe-hedef araması release derlemede 50 ms altında tamamlanır.
 

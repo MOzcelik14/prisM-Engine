@@ -1,14 +1,15 @@
 //! Integration tests for H.264 transforms, intra prediction, CAVLC, and `H264Decoder`.
 
 use media_codecs::h264::{
-    Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
-    decode_cavlc_block, dequant_4x4, hadamard_2x2, hadamard_4x4, idct_4x4, predict_intra_4x4,
-    predict_intra_8x8_chroma, predict_intra_16x16, register_builtin_decoders,
+    DecodedPictureBuffer, Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors,
+    IntraChromaMode, deblock_frame, decode_cavlc_block, dequant_4x4, hadamard_2x2, hadamard_4x4,
+    idct_4x4, mc_chroma_block, mc_luma_block, predict_intra_4x4, predict_intra_8x8_chroma,
+    predict_intra_16x16, register_builtin_decoders,
 };
 use media_codecs::{CodecRegistry, DecodedFrame};
-use media_core::{CodecId, CodecParameters, MediaError, Packet, StreamId, TimeBase};
+use media_core::{CodecId, CodecParameters, FrameInfo, MediaError, Packet, StreamId, TimeBase};
 use media_io::BitReader;
-use media_video::{PixelFormat, yuv420p_to_rgba8};
+use media_video::{PixelFormat, VideoFrame, yuv420p_to_rgba8};
 
 #[test]
 fn h264_transforms_and_dequant() {
@@ -218,4 +219,93 @@ fn h264_decoder_decodes_cavlc_i16x16_and_i4x4_frames() {
         panic!("expected video frame");
     };
     assert!(f4.buffer.plane(0).unwrap().data().iter().all(|&p| p == 128));
+}
+
+#[test]
+fn dpb_deblock_inter_and_pslice_decode() {
+    // 1. DPB sliding window
+    let mut dpb = DecodedPictureBuffer::new(2);
+    let info = FrameInfo::new(TimeBase::MPEG_TS);
+    let f1 = VideoFrame::allocate(16, 16, PixelFormat::Yuv420p, info).unwrap();
+    let f2 = VideoFrame::allocate(16, 16, PixelFormat::Yuv420p, info).unwrap();
+    let f3 = VideoFrame::allocate(16, 16, PixelFormat::Yuv420p, info).unwrap();
+    dpb.push_reference(f1, 0, 0);
+    dpb.push_reference(f2, 1, 2);
+    dpb.push_reference(f3, 2, 4);
+    assert_eq!(dpb.len(), 2);
+    assert_eq!(dpb.get_ref_l0(0).unwrap().frame_num, 2);
+    assert_eq!(dpb.get_ref_l0(1).unwrap().frame_num, 1);
+
+    // 2. Deblocking smooths a step edge across 16x16 MB boundary
+    let mut blk = VideoFrame::allocate(32, 16, PixelFormat::Yuv420p, info).unwrap();
+    let stride = blk.buffer.plane(0).unwrap().stride();
+    let data = blk.buffer.planes_mut()[0].data_mut();
+    for r in 0..16 {
+        data[r * stride..r * stride + 16].fill(100);
+        data[r * stride + 16..r * stride + 32].fill(112);
+    }
+    deblock_frame(&mut blk, 2, 1, &[26, 26], &[true, true]);
+    let after = blk.buffer.plane(0).unwrap().row(0).unwrap();
+    assert!(after[15] > 100 && after[16] < 112);
+
+    // 3. Motion compensation (half-pel and chroma)
+    let mut ref_mc = VideoFrame::allocate(16, 16, PixelFormat::Yuv420p, info).unwrap();
+    ref_mc.buffer.planes_mut()[0].data_mut().fill(64);
+    ref_mc.buffer.planes_mut()[1].data_mut().fill(96);
+    let mut mc_y = [0_u8; 16];
+    mc_luma_block(&ref_mc, 0, 0, 4, 4, 2, 2, &mut mc_y);
+    assert!(mc_y.iter().all(|&v| v == 64));
+    let mut mc_u = [0_u8; 16];
+    mc_chroma_block(&ref_mc, 1, 0, 0, 4, 4, 4, 4, &mut mc_u);
+    assert!(mc_u.iter().all(|&v| v == 96));
+
+    // 4. Multi-frame IDR I_16x16 (pts=0) followed by P_Skip non-IDR slice (pts=30000)
+    let mut registry = CodecRegistry::new();
+    register_builtin_decoders(&mut registry);
+    let mut dec = registry
+        .create_decoder(&CodecParameters::new(CodecId::H264))
+        .unwrap();
+
+    let sps_nal = [0x67, 0x42, 0x00, 0x1E, 0xDD, 0xC4];
+    let pps_nal = [0x68, 0xCE, 0x38, 0x80];
+    let idr_nal = [0x65, 0x88, 0x84, 0x93, 0x80];
+
+    // P-slice (nal_unit_type=1, nal_ref_idc=2 -> 0x41):
+    // first_mb=0(1:'1'), slice_type=0(1:'1'), pps_id=0(1:'1'), frame_num=1(4:'0001'),
+    // adaptive_ref_pic_marking_mode_flag=0(1:'0') -> 8 bits: 1110_0010 = 0xE2
+    // slice_qp_delta=0(1:'1'), mb_skip_run=1(3:'010') -> 0b1010_0000 = 0xA0
+    let p_nal = [0x41, 0xE2, 0xA0];
+
+    let mut idr_pkt_data = Vec::new();
+    for nal in [&sps_nal[..], &pps_nal[..], &idr_nal[..]] {
+        idr_pkt_data.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        idr_pkt_data.extend_from_slice(nal);
+    }
+    let mut p_pkt_data = vec![0x00, 0x00, 0x00, 0x01];
+    p_pkt_data.extend_from_slice(&p_nal);
+
+    let mut pkt1 = Packet::new(StreamId(1), idr_pkt_data, TimeBase::MPEG_TS);
+    pkt1.pts = Some(0);
+    dec.send_packet(&pkt1).unwrap();
+    let DecodedFrame::Video(vf1) = dec.receive_frame().unwrap() else {
+        panic!("expected IDR video frame");
+    };
+    assert!(vf1.info.is_keyframe);
+
+    let mut pkt2 = Packet::new(StreamId(1), p_pkt_data, TimeBase::MPEG_TS);
+    pkt2.pts = Some(30_000);
+    dec.send_packet(&pkt2).unwrap();
+    let DecodedFrame::Video(vf2) = dec.receive_frame().unwrap() else {
+        panic!("expected P-slice video frame");
+    };
+    assert!(!vf2.info.is_keyframe);
+    assert_eq!(vf2.info.pts, Some(30_000));
+    assert!(
+        vf2.buffer
+            .plane(0)
+            .unwrap()
+            .data()
+            .iter()
+            .all(|&p| p == 128)
+    );
 }

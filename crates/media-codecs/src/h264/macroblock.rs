@@ -57,6 +57,12 @@ pub struct MacroblockContext {
     nz_cb: Vec<[u8; 4]>,
     nz_cr: Vec<[u8; 4]>,
     intra4x4_modes: Vec<[Intra4x4Mode; 16]>,
+    /// Per-macroblock QP for deblocking.
+    pub mb_qps: Vec<u8>,
+    /// Whether each macroblock was intra-coded (for deblocking `bS`).
+    pub mb_is_intra: Vec<bool>,
+    /// Per-macroblock motion vectors `(mv_x, mv_y)` in quarter-pel units.
+    pub mvs: Vec<(i32, i32)>,
     qp: i32,
 }
 
@@ -64,13 +70,45 @@ impl MacroblockContext {
     /// Allocates context state for `mb_w * mb_h` macroblocks starting at `slice_qp`.
     pub fn new(mb_w: usize, mb_h: usize, slice_qp: i32) -> Self {
         let total = mb_w * mb_h;
+        let init_qp = slice_qp.clamp(0, 51);
         Self {
             mb_w,
             nz_luma: vec![[0_u8; 16]; total],
             nz_cb: vec![[0_u8; 4]; total],
             nz_cr: vec![[0_u8; 4]; total],
             intra4x4_modes: vec![[Intra4x4Mode::Dc; 16]; total],
-            qp: slice_qp.clamp(0, 51),
+            mb_qps: vec![init_qp as u8; total],
+            mb_is_intra: vec![true; total],
+            mvs: vec![(0, 0); total],
+            qp: init_qp,
+        }
+    }
+
+    fn predict_mv(&self, mb_x: usize, mb_y: usize) -> (i32, i32) {
+        let a = if mb_x > 0 {
+            Some(self.mvs[mb_y * self.mb_w + (mb_x - 1)])
+        } else {
+            None
+        };
+        let b = if mb_y > 0 {
+            Some(self.mvs[(mb_y - 1) * self.mb_w + mb_x])
+        } else {
+            None
+        };
+        let c = if mb_y > 0 && mb_x + 1 < self.mb_w {
+            Some(self.mvs[(mb_y - 1) * self.mb_w + (mb_x + 1)])
+        } else if mb_y > 0 && mb_x > 0 {
+            Some(self.mvs[(mb_y - 1) * self.mb_w + (mb_x - 1)])
+        } else {
+            None
+        };
+        match (a, b, c) {
+            (Some(va), Some(vb), Some(vc)) => {
+                (median3(va.0, vb.0, vc.0), median3(va.1, vb.1, vc.1))
+            }
+            (Some(va), None, None) => va,
+            (None, Some(vb), None) => vb,
+            _ => (0, 0),
         }
     }
 
@@ -150,12 +188,245 @@ impl MacroblockContext {
     }
 }
 
+fn median3(a: i32, b: i32, c: i32) -> i32 {
+    a + b + c - a.min(b).min(c) - a.max(b).max(c)
+}
+
 fn combine_nc(left: Option<u8>, top: Option<u8>) -> i8 {
     match (left, top) {
         (Some(l), Some(t)) => ((u16::from(l) + u16::from(t) + 1) >> 1) as i8,
         (Some(v), None) | (None, Some(v)) => v as i8,
         (None, None) => 0,
     }
+}
+
+/// Decodes a CAVLC P-slice (`mb_skip_run` + `P_L0_16x16` + Intra MBs) into `frame`
+/// using `ref_l0` as the reference picture.
+pub fn decode_cavlc_p_slice(
+    br: &mut BitReader<'_>,
+    frame: &mut VideoFrame,
+    ref_l0: &VideoFrame,
+    ctx: &mut MacroblockContext,
+    total_mbs: usize,
+) -> Result<()> {
+    let mut mb_idx = 0;
+    while mb_idx < total_mbs {
+        let skip_run = usize::try_from(br.read_ue()?)
+            .map_err(|_| MediaError::InvalidData("mb_skip_run overflow".to_owned()))?;
+        for _ in 0..skip_run {
+            if mb_idx >= total_mbs {
+                return Err(MediaError::InvalidData(
+                    "mb_skip_run exceeds slice macroblocks".to_owned(),
+                ));
+            }
+            let mb_x = mb_idx % ctx.mb_w;
+            let mb_y = mb_idx / ctx.mb_w;
+            let (mv_x, mv_y) = ctx.predict_mv(mb_x, mb_y);
+            ctx.mvs[mb_idx] = (mv_x, mv_y);
+            ctx.mb_is_intra[mb_idx] = false;
+            ctx.mb_qps[mb_idx] = ctx.qp as u8;
+            copy_mc_16x16(ref_l0, frame, mb_x, mb_y, mv_x, mv_y);
+            mb_idx += 1;
+        }
+        if mb_idx >= total_mbs {
+            break;
+        }
+
+        let mb_x = mb_idx % ctx.mb_w;
+        let mb_y = mb_idx / ctx.mb_w;
+        let mb_type = br.read_ue()?;
+        if mb_type == 0 {
+            // P_L0_16x16
+            let (mvp_x, mvp_y) = ctx.predict_mv(mb_x, mb_y);
+            let mvd_x = br.read_se()?;
+            let mvd_y = br.read_se()?;
+            let mv_x = mvp_x + mvd_x;
+            let mv_y = mvp_y + mvd_y;
+            ctx.mvs[mb_idx] = (mv_x, mv_y);
+            ctx.mb_is_intra[mb_idx] = false;
+            copy_mc_16x16(ref_l0, frame, mb_x, mb_y, mv_x, mv_y);
+
+            let cbp_code = usize::try_from(br.read_ue()?)
+                .map_err(|_| MediaError::InvalidData("P-MB CBP overflow".to_owned()))?;
+            let cbp = *INTER_CBP_MAP
+                .get(cbp_code)
+                .ok_or_else(|| MediaError::InvalidData(format!("invalid P-MB CBP {cbp_code}")))?;
+            if cbp != 0 {
+                let qp_delta = br.read_se()?;
+                ctx.qp = (ctx.qp + qp_delta).clamp(0, 51);
+                let qp = ctx.qp as u8;
+                ctx.mb_qps[mb_idx] = qp;
+                let cbp_luma = cbp & 0x0F;
+                let cbp_chroma = (cbp >> 4) & 0x03;
+                apply_inter_luma_residual(br, frame, ctx, mb_idx, mb_x, mb_y, cbp_luma, qp)?;
+                apply_inter_chroma_residual(br, frame, ctx, mb_idx, mb_x, mb_y, cbp_chroma, qp)?;
+            } else {
+                ctx.mb_qps[mb_idx] = ctx.qp as u8;
+            }
+        } else if mb_type >= 5 {
+            // Intra MB inside P-slice (mb_type - 5 maps to I-slice mb_type 0..=25)
+            decode_cavlc_i_macroblock_with_type(br, frame, ctx, mb_idx, mb_type - 5)?;
+        } else {
+            return Err(MediaError::UnsupportedFormat(format!(
+                "P-slice sub-partition mb_type {mb_type} not yet supported"
+            )));
+        }
+        mb_idx += 1;
+    }
+    Ok(())
+}
+
+/// ITU-T H.264 Table 9-4: `me(v)` mapping for Inter `coded_block_pattern`.
+const INTER_CBP_MAP: [u8; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
+    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
+];
+
+fn copy_mc_16x16(
+    ref_frame: &VideoFrame,
+    dst: &mut VideoFrame,
+    mb_x: usize,
+    mb_y: usize,
+    mv_x: i32,
+    mv_y: i32,
+) {
+    let mut y_pred = [0_u8; 256];
+    crate::h264::inter::mc_luma_block(
+        ref_frame,
+        (mb_x * 16) as isize,
+        (mb_y * 16) as isize,
+        16,
+        16,
+        mv_x,
+        mv_y,
+        &mut y_pred,
+    );
+    write_luma_16x16(dst, mb_x, mb_y, &y_pred);
+
+    let mut u_pred = [0_u8; 64];
+    crate::h264::inter::mc_chroma_block(
+        ref_frame,
+        1,
+        (mb_x * 8) as isize,
+        (mb_y * 8) as isize,
+        8,
+        8,
+        mv_x,
+        mv_y,
+        &mut u_pred,
+    );
+    write_chroma_8x8(dst, 1, mb_x, mb_y, &u_pred);
+
+    let mut v_pred = [0_u8; 64];
+    crate::h264::inter::mc_chroma_block(
+        ref_frame,
+        2,
+        (mb_x * 8) as isize,
+        (mb_y * 8) as isize,
+        8,
+        8,
+        mv_x,
+        mv_y,
+        &mut v_pred,
+    );
+    write_chroma_8x8(dst, 2, mb_x, mb_y, &v_pred);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inter_luma_residual(
+    br: &mut BitReader<'_>,
+    frame: &mut VideoFrame,
+    ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_x: usize,
+    mb_y: usize,
+    cbp_luma: u8,
+    qp: u8,
+) -> Result<()> {
+    for (blk_idx, &(bx_px, by_px)) in LUMA_4X4_POS.iter().enumerate() {
+        let i8x8 = blk_idx / 4;
+        if (cbp_luma & (1 << i8x8)) == 0 {
+            continue;
+        }
+        let mut coeffs = [0_i32; 16];
+        let nc = ctx.luma_nc(mb_x, mb_y, blk_idx);
+        let tc = decode_cavlc_block(br, &mut coeffs, 16, nc)?;
+        ctx.nz_luma[mb_idx][blk_idx] = tc;
+        dequant_4x4(&mut coeffs, qp, false);
+        let mut res = [0_i32; 16];
+        idct_4x4(&coeffs, &mut res);
+
+        let y_plane = &mut frame.buffer.planes_mut()[0];
+        let stride = y_plane.stride();
+        let data = y_plane.data_mut();
+        for r in 0..4 {
+            for c in 0..4 {
+                let idx = (mb_y * 16 + by_px + r) * stride + (mb_x * 16 + bx_px + c);
+                data[idx] = (i32::from(data[idx]) + res[r * 4 + c]).clamp(0, 255) as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inter_chroma_residual(
+    br: &mut BitReader<'_>,
+    frame: &mut VideoFrame,
+    ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_x: usize,
+    mb_y: usize,
+    cbp_chroma: u8,
+    qp: u8,
+) -> Result<()> {
+    if cbp_chroma == 0 {
+        return Ok(());
+    }
+    let mut dc_cb = [0_i32; 4];
+    let mut dc_cr = [0_i32; 4];
+    let mut tmp = [0_i32; 16];
+    let _ = decode_cavlc_block(br, &mut tmp, 4, -1)?;
+    dc_cb.copy_from_slice(&tmp[..4]);
+    dc_cb = hadamard_2x2(&dc_cb);
+
+    let _ = decode_cavlc_block(br, &mut tmp, 4, -1)?;
+    dc_cr.copy_from_slice(&tmp[..4]);
+    dc_cr = hadamard_2x2(&dc_cr);
+
+    let mut ac_cb = [[0_i32; 16]; 4];
+    let mut ac_cr = [[0_i32; 16]; 4];
+    if cbp_chroma >= 2 {
+        for (i, blk) in ac_cb.iter_mut().enumerate() {
+            let nc = ctx.chroma_nc(mb_x, mb_y, i, false);
+            ctx.nz_cb[mb_idx][i] = decode_cavlc_block(br, blk, 15, nc)?;
+            dequant_4x4(blk, qp, true);
+        }
+        for (i, blk) in ac_cr.iter_mut().enumerate() {
+            let nc = ctx.chroma_nc(mb_x, mb_y, i, true);
+            ctx.nz_cr[mb_idx][i] = decode_cavlc_block(br, blk, 15, nc)?;
+            dequant_4x4(blk, qp, true);
+        }
+    }
+
+    for (plane_idx, (dc, ac)) in [(1, (&dc_cb, &ac_cb)), (2, (&dc_cr, &ac_cr))] {
+        let plane = &mut frame.buffer.planes_mut()[plane_idx];
+        let stride = plane.stride();
+        let data = plane.data_mut();
+        for (blk_idx, &(cx, cy)) in CHROMA_4X4_POS.iter().enumerate() {
+            let mut block = ac[blk_idx];
+            block[0] = dc[blk_idx] >> 1;
+            let mut res = [0_i32; 16];
+            idct_4x4(&block, &mut res);
+            for r in 0..4 {
+                for c in 0..4 {
+                    let idx = (mb_y * 8 + cy + r) * stride + (mb_x * 8 + cx + c);
+                    data[idx] = (i32::from(data[idx]) + res[r * 4 + c]).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decodes a single CAVLC I-slice macroblock (`I_4x4`, `I_16x16`, or `I_PCM`)
@@ -166,11 +437,22 @@ pub fn decode_cavlc_i_macroblock(
     ctx: &mut MacroblockContext,
     mb_idx: usize,
 ) -> Result<()> {
+    let mb_type = br.read_ue()?;
+    decode_cavlc_i_macroblock_with_type(br, frame, ctx, mb_idx, mb_type)
+}
+
+fn decode_cavlc_i_macroblock_with_type(
+    br: &mut BitReader<'_>,
+    frame: &mut VideoFrame,
+    ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_type: u32,
+) -> Result<()> {
     let mb_x = mb_idx % ctx.mb_w;
     let mb_y = mb_idx / ctx.mb_w;
-    let mb_type = br.read_ue()?;
+    ctx.mb_is_intra[mb_idx] = true;
 
-    match mb_type {
+    let res = match mb_type {
         0 => decode_i4x4(br, frame, ctx, mb_idx, mb_x, mb_y),
         1..=24 => decode_i16x16(br, frame, ctx, mb_idx, mb_x, mb_y, mb_type),
         25 => {
@@ -185,7 +467,9 @@ pub fn decode_cavlc_i_macroblock(
         other => Err(MediaError::InvalidData(format!(
             "invalid H.264 I-slice mb_type {other}"
         ))),
-    }
+    };
+    ctx.mb_qps[mb_idx] = ctx.qp as u8;
+    res
 }
 
 fn decode_i16x16(
