@@ -16,3 +16,4 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - Integration test suites across core crates and GitHub Actions CI for Linux.
 - Bilingual documentation (`en` / `tr-TR`) and Architecture Decision Records (ADRs).
 - Dual licensing under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- Consumer alignment & gap analysis for **triM.** (`docs/integration/trim-requirements.md`, ADRs `0003` & `0004`, `docs/testing/test-assets-plan.md`), updated `ROADMAP` with measurable exit criteria, and non-breaking helpers (`MediaError::is_recoverable`, `is_unsupported_codec`, `is_unsupported`, `TimeBase::from_rational`/`as_rational`, `Timestamp::checked_add`/`checked_sub`, `Stream::start_timecode`, `Plane::into_vec`, `PixelBuffer::into_planes`, `CodecRegistry::supports_decoder`).
