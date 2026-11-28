@@ -36,10 +36,11 @@ This roadmap outlines the phased engineering milestones for **prisM. Engine**, p
 
 **Exit Criteria:** Decoded `Yuv420p` frames match reference decoder output bit-exact (or PSNR/exactness threshold for any documented rounding) across all H.264 test clips; cold keyframe-to-target seek completes under 50 ms on 1080p intra/short-GOP test clips in release builds.
 
-## Phase 4 — Audio Infrastructure & A/V Sync
-- Audio packet framing and sample-accurate PTS tracking
-- Initial audio codec support (`PCM` + `AAC` in MP4)
-- Sample format conversion & resampling (`F32 Planar -> I16 Interleaved` at `48 kHz` stereo)
+## Phase 4 — Audio Infrastructure & A/V Sync (In Progress)
+- [x] Sample format conversion & resampling (`convert_audio_frame`, `to_playback_s16le_48k_stereo`: `F32 Planar -> 48 kHz stereo I16 Interleaved`)
+- [x] `PcmDecoder` (`U8`/`I16`/`I32`/`F32`) registered in `CodecRegistry`
+- [ ] Audio packet framing and sample-accurate PTS tracking
+- [ ] `AAC` audio decoder in MP4
 
 **Exit Criteria:** Decoded audio matches reference PCM within `<= 1 LSB` (or exact for integer PCM) and maintains zero-drift integer timestamp alignment with video streams over 60+ minute synthetic timeline tests.
 

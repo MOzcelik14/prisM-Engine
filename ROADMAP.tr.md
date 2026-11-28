@@ -36,10 +36,11 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 **Çıkış Kriteri:** Çözülen `Yuv420p` kareleri tüm H.264 test kliplerinde referans decoder çıktısıyla bit-birebir (veya belgelenmiş yuvarlama eşiği içinde) eşleşir; 1080p kısa-GOP test kliplerinde soğuk keyframe-hedef araması release derlemede 50 ms altında tamamlanır.
 
-## Faz 4 — Ses Altyapısı ve A/V Senkronizasyonu
-- Ses paketi çerçeveleme ve örnek-hassas PTS takibi
-- İlk ses kodek desteği (`PCM` + MP4 içinde `AAC`)
-- Örnek formatı dönüşümü ve yeniden örnekleme (`F32 Planar -> 48 kHz stereo I16 Interleaved`)
+## Faz 4 — Ses Altyapısı ve A/V Senkronizasyonu (Devam Ediyor)
+- [x] Örnek formatı dönüşümü ve yeniden örnekleme (`convert_audio_frame`, `to_playback_s16le_48k_stereo`: `F32 Planar -> 48 kHz stereo I16 Interleaved`)
+- [x] `CodecRegistry`'de kayıtlı `PcmDecoder` (`U8`/`I16`/`I32`/`F32`)
+- [ ] Ses paketi çerçeveleme ve örnek-hassas PTS takibi
+- [ ] MP4 içinde `AAC` ses çözücü
 
 **Çıkış Kriteri:** Çözülen ses referans PCM ile `<= 1 LSB` içinde (tam sayı PCM için birebir) eşleşir ve 60+ dakikalık sentetik zaman çizelgesi testlerinde video akışlarıyla sıfır sapmalı tam sayı zaman hizalamasını korur.
 

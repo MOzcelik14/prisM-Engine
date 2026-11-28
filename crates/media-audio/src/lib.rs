@@ -1,8 +1,10 @@
 //! Audio frame, sample format, channel layout, and sample buffer infrastructure
 //! for **prisM. Engine**.
 
+pub mod convert;
 pub mod format;
 pub mod frame;
 
+pub use convert::{convert_audio_frame, to_playback_s16le_48k_stereo};
 pub use format::{ChannelLayout, SampleFormat, SampleLayout};
 pub use frame::{AudioBuffer, AudioFrame};
