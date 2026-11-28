@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Media I/O traits, file/memory sources, and bounded byte-level readers for prisM. Engine."
 
 [dependencies]

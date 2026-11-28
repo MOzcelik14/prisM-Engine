@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Decoder/encoder traits, codec capabilities, and codec registry for prisM. Engine."
 
 [dependencies]

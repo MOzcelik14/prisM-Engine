@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Audio frame, sample format, channel layout, and sample buffer types for prisM. Engine."
 
 [dependencies]

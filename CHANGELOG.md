@@ -15,3 +15,4 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - Video (`VideoFrame`, `Plane`, `PixelFormat`, `ColorSpace`) and audio (`AudioFrame`, `AudioBuffer`, `SampleFormat`, `ChannelLayout`) frame structures.
 - Integration test suites across core crates and GitHub Actions CI for Linux.
 - Bilingual documentation (`en` / `tr-TR`) and Architecture Decision Records (ADRs).
+- Dual licensing under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).

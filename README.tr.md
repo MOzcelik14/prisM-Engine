@@ -102,4 +102,7 @@ Katkılar hem İngilizce hem de Türkçe olarak memnuniyetle karşılanır. Pull
 
 ## Lisans
 
-Lisans seçimi (MIT / Apache-2.0 / GPL-3.0) proje yöneticisinin **nihai onayını beklemektedir**.
+Bu proje, tercihinize göre aşağıdaki iki lisanstan biri altında lisanslanmıştır:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))

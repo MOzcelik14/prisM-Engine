@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Container demuxing, muxing, and format probing interfaces for prisM. Engine."
 
 [dependencies]

@@ -102,4 +102,9 @@ Contributions are welcome in both English and Turkish. Please read [CONTRIBUTING
 
 ## License
 
-License selection (MIT / Apache-2.0 / GPL-3.0) is currently **pending final decision** by the project maintainer.
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
