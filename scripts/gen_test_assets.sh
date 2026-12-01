@@ -32,5 +32,15 @@ ffmpeg -y -v error \
   -ac 2 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -g 1 \
   -c:a pcm_s16le "$OUT_DIR/synth_64x64_h264_pcm.mov"
 
+# 4. 64x64 MP4 with Baseline H.264 + AAC-LC 48kHz stereo + reference decoded f32le PCM
+ffmpeg -y -v error \
+  -f lavfi -i "testsrc2=s=64x64:d=0.2:r=25" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.2" \
+  -ac 2 -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p -g 5 -bf 0 -crf 20 \
+  -c:a aac -b:a 128k "$OUT_DIR/synth_64x64_h264_aac.mp4"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_h264_aac.mp4" \
+  -f f32le -acodec pcm_f32le "$OUT_DIR/synth_64x64_h264_aac.f32"
+
 echo "Generated test assets in $OUT_DIR:"
 ls -lh "$OUT_DIR"

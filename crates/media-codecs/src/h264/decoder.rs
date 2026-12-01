@@ -20,7 +20,7 @@ use crate::h264::slice::{SliceHeader, SliceType};
 use crate::h264::sps::SequenceParameterSet;
 use crate::registry::{CodecCapabilities, CodecDescriptor, CodecRegistry};
 
-/// Registers built-in native decoders (`prism-h264`, `prism-pcm`) into `registry`.
+/// Registers built-in native decoders (`prism-h264`, `prism-aac`, `prism-pcm`) into `registry`.
 pub fn register_builtin_decoders(registry: &mut CodecRegistry) {
     registry.register_decoder(
         CodecDescriptor {
@@ -33,6 +33,18 @@ pub fn register_builtin_decoders(registry: &mut CodecRegistry) {
             },
         },
         Box::new(|params| Ok(Box::new(H264Decoder::new(params)?))),
+    );
+    registry.register_decoder(
+        CodecDescriptor {
+            codec_id: CodecId::Aac,
+            implementation_name: "prism-aac",
+            capabilities: CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(crate::aac::AacDecoder::new(params)?))),
     );
     registry.register_decoder(
         CodecDescriptor {

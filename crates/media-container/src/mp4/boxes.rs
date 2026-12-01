@@ -439,9 +439,10 @@ fn parse_stsd<S: MediaSource>(
             }
         }
         MediaType::Audio => {
-            // AudioSampleEntry: 8 bytes reserved + channel_count(2) + sample_size(2) +
-            // pre_defined(2) + reserved(2) + sample_rate_16_16(4) = 20 bytes
-            reader.inner_mut().skip(8)?;
+            // AudioSampleEntry: version(2) + revision(2) + vendor(4) + channel_count(2) +
+            // sample_size(2) + pre_defined(2) + reserved(2) + sample_rate_16_16(4) = 20 bytes
+            let version = reader.read_u16_be()?;
+            reader.inner_mut().skip(6)?;
             let channels = reader.read_u16_be()?;
             let _sample_size = reader.read_u16_be()?;
             reader.inner_mut().skip(4)?;
@@ -451,6 +452,31 @@ fn parse_stsd<S: MediaSource>(
                 sample_rate,
                 channels,
             });
+
+            match version {
+                1 => reader.inner_mut().skip(16)?,
+                2 => reader.inner_mut().skip(36)?,
+                _ => {}
+            }
+
+            while reader.inner_mut().position()? + 8 <= entry_end {
+                let Some(child) = read_box_header(reader)? else {
+                    break;
+                };
+                let child_end = child.end_offset().unwrap_or(entry_end).min(entry_end);
+                if &child.fourcc == b"esds"
+                    && let Some(payload_len) = child.payload_size()
+                {
+                    let len = usize::try_from(payload_len).map_err(|_| {
+                        MediaError::InvalidData("esds size overflows usize".to_owned())
+                    })?;
+                    let payload = reader.read_vec_bounded(len, MAX_METADATA_BOX_BYTES)?;
+                    if let Some(asc) = parse_esds_audio_specific_config(&payload) {
+                        params.extra_data = asc;
+                    }
+                }
+                reader.inner_mut().seek_to(child_end)?;
+            }
         }
         _ => {}
     }
@@ -571,4 +597,72 @@ fn parse_stss<S: MediaSource>(reader: &mut ByteReader<S>, track: &mut ParsedTrac
     }
     track.sync_samples = Some(sync);
     Ok(())
+}
+
+fn read_esds_descr_header(data: &[u8], pos: &mut usize) -> Option<(u8, usize)> {
+    let tag = *data.get(*pos)?;
+    *pos += 1;
+    let mut len = 0_usize;
+    for _ in 0..4 {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        len = (len << 7) | usize::from(byte & 0x7F);
+        if (byte & 0x80) == 0 {
+            return Some((tag, len));
+        }
+    }
+    Some((tag, len))
+}
+
+fn parse_esds_audio_specific_config(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let mut pos = 4; // Skip FullBox version (1) + flags (3)
+    while pos < payload.len() {
+        let (tag, len) = read_esds_descr_header(payload, &mut pos)?;
+        let end = pos.saturating_add(len).min(payload.len());
+        if tag == 0x03 {
+            // ES_Descriptor: ES_ID(2) + flags(1)
+            if pos + 3 > end {
+                return None;
+            }
+            let flags = payload[pos + 2];
+            pos += 3;
+            if (flags & 0x80) != 0 {
+                pos = pos.saturating_add(2);
+            }
+            if (flags & 0x40) != 0 {
+                let url_len = usize::from(*payload.get(pos)?);
+                pos = pos.saturating_add(1 + url_len);
+            }
+            if (flags & 0x20) != 0 {
+                pos = pos.saturating_add(2);
+            }
+            while pos < end {
+                let (sub_tag, sub_len) = read_esds_descr_header(payload, &mut pos)?;
+                let sub_end = pos.saturating_add(sub_len).min(end);
+                if sub_tag == 0x04 {
+                    // DecoderConfigDescriptor: 13-byte fixed header before sub-descriptors
+                    if pos + 13 > sub_end {
+                        return None;
+                    }
+                    pos += 13;
+                    while pos < sub_end {
+                        let (dsi_tag, dsi_len) = read_esds_descr_header(payload, &mut pos)?;
+                        let dsi_end = pos.saturating_add(dsi_len).min(sub_end);
+                        if dsi_tag == 0x05 {
+                            return Some(payload[pos..dsi_end].to_vec());
+                        }
+                        pos = dsi_end;
+                    }
+                    return None;
+                }
+                pos = sub_end;
+            }
+            return None;
+        }
+        pos = end;
+    }
+    None
 }

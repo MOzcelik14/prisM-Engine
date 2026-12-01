@@ -134,11 +134,23 @@ fn build_audio_trak(chunk_off: u32) -> Vec<u8> {
     hdlr.extend_from_slice(b"soun");
     let hdlr_box = make_full_box(*b"hdlr", 0, 0, &hdlr);
 
+    let mut esds_desc = Vec::new();
+    // ES_Descriptor (0x03), len = 25 (3 + 19 + 3)
+    esds_desc.extend_from_slice(&[0x03, 25, 0x00, 0x02, 0x00]);
+    // DecoderConfigDescriptor (0x04), len = 17 (13 + 4), objectTypeIndication=0x40 (MPEG-4 Audio)
+    esds_desc.extend_from_slice(&[0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // DecoderSpecificInfo (0x05), len = 2, AudioSpecificConfig = 0x11, 0x90 (AAC-LC 48kHz stereo)
+    esds_desc.extend_from_slice(&[0x05, 2, 0x11, 0x90]);
+    // SLConfigDescriptor (0x06), len = 1
+    esds_desc.extend_from_slice(&[0x06, 1, 0x02]);
+    let esds_box = make_full_box(*b"esds", 0, 0, &esds_desc);
+
     let mut mp4a_p = vec![0_u8; 8 + 8];
     mp4a_p.extend_from_slice(&2_u16.to_be_bytes());
     mp4a_p.extend_from_slice(&16_u16.to_be_bytes());
     mp4a_p.extend_from_slice(&[0_u8; 4]);
     mp4a_p.extend_from_slice(&(48_000_u32 << 16).to_be_bytes());
+    mp4a_p.extend_from_slice(&esds_box);
     let mp4a_box = make_box(*b"mp4a", &mp4a_p);
     let mut stsd_p = Vec::new();
     stsd_p.extend_from_slice(&1_u32.to_be_bytes());
@@ -258,6 +270,7 @@ fn mp4_demuxer_reads_metadata_packets_and_seeks() {
     let a_stream = info.audio_streams().next().unwrap();
     assert_eq!(a_stream.id, StreamId(2));
     assert_eq!(a_stream.codec.codec_id, CodecId::Aac);
+    assert_eq!(a_stream.codec.extra_data, vec![0x11, 0x90]);
     assert_eq!(a_stream.codec.audio.as_ref().unwrap().sample_rate, 48_000);
     assert_eq!(a_stream.codec.audio.as_ref().unwrap().channels, 2);
 

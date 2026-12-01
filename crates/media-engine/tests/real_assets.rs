@@ -4,8 +4,9 @@
 
 use std::path::Path;
 
+use media_audio::SampleFormat;
 use media_codecs::DecodedFrame;
-use media_core::MediaError;
+use media_core::{CodecId, MediaError};
 use media_engine::MediaSession;
 use media_io::FileSource;
 
@@ -143,6 +144,94 @@ fn real_x264_baseline_gop_mp4_demux_and_decode() {
             let psnr = y_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + 64 * 64]);
             assert!(psnr > 25.0, "gop frame {idx} Y PSNR too low: {psnr:.2} dB");
         }
+    }
+}
+
+#[test]
+fn real_x264_h264_aac_mp4_demux_and_decode() {
+    let mp4_path = asset_path("synth_64x64_h264_aac.mp4");
+    if !mp4_path.exists() {
+        return;
+    }
+
+    let src = FileSource::open(&mp4_path).unwrap();
+    let mut session = MediaSession::open_mp4_builtin(src).unwrap();
+    {
+        let info = session.media_info();
+        assert_eq!(info.format_name, "mp4");
+        assert_eq!(info.video_streams().count(), 1);
+        let a_stream = info.audio_streams().next().unwrap();
+        assert_eq!(a_stream.codec.codec_id, CodecId::Aac);
+        assert!(
+            !a_stream.codec.extra_data.is_empty(),
+            "MP4 esds AudioSpecificConfig must be extracted"
+        );
+    }
+
+    let mut v_frames = Vec::new();
+    let mut a_samples = Vec::new();
+    let mut a_count = 0_usize;
+    loop {
+        match session.next_frame() {
+            Ok((_id, DecodedFrame::Video(vf))) => v_frames.push(vf),
+            Ok((_id, DecodedFrame::Audio(af))) => {
+                a_count += 1;
+                assert_eq!(af.sample_rate, 48_000);
+                assert_eq!(af.channel_layout.channels(), 2);
+                assert_eq!(af.sample_format, SampleFormat::F32);
+                let plane = af.buffer.plane(0).unwrap();
+                for chunk in plane.chunks_exact(4) {
+                    a_samples.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("decode failed on real H.264+AAC MP4: {e}"),
+        }
+    }
+    assert_eq!(v_frames.len(), 5);
+    assert!(a_count > 0);
+
+    let f32_path = asset_path("synth_64x64_h264_aac.f32");
+    if f32_path.exists() {
+        let ref_bytes = std::fs::read(&f32_path).unwrap();
+        let ref_samples: Vec<f32> = ref_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        // Account for MP4/AAC encoder priming delay (typically 1024 samples = 2048 stereo floats).
+        let mut best_snr = f64::NEG_INFINITY;
+        for lag_frames in 0..=2048_usize {
+            let off = lag_frames * 2;
+            if off >= a_samples.len() {
+                break;
+            }
+            let cmp_len = (a_samples.len() - off).min(ref_samples.len());
+            if cmp_len < 4096 {
+                break;
+            }
+            let mut sig_pow = 0.0_f64;
+            let mut err_pow = 0.0_f64;
+            for (&actual, &expected) in a_samples[off..off + cmp_len]
+                .iter()
+                .zip(&ref_samples[..cmp_len])
+            {
+                let e = f64::from(actual) - f64::from(expected);
+                let s = f64::from(expected);
+                sig_pow += s * s;
+                err_pow += e * e;
+            }
+            if err_pow > 0.0 && sig_pow > 0.0 {
+                let snr = 10.0 * (sig_pow / err_pow).log10();
+                best_snr = best_snr.max(snr);
+            } else if err_pow == 0.0 {
+                best_snr = 99.0;
+            }
+        }
+        assert!(
+            best_snr > 30.0,
+            "decoded AAC-LC SNR against ffmpeg reference too low: {best_snr:.2} dB"
+        );
     }
 }
 
