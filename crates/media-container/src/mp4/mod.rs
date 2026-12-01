@@ -2,5 +2,6 @@
 
 pub mod boxes;
 pub mod demuxer;
+pub(crate) mod fragment;
 
 pub use demuxer::Mp4Demuxer;

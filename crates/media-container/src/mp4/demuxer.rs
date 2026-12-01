@@ -1,10 +1,10 @@
 //! MP4/MOV [`Demuxer`] implementation and sample-table indexer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use media_core::{
-    CodecId, CodecParameters, MediaError, MediaInfo, Metadata, Packet, PacketFlags, Result, Stream,
-    StreamId, TimeBase, Timestamp,
+    CodecId, CodecParameters, MediaError, MediaInfo, MediaType, Metadata, Packet, PacketFlags,
+    Result, Stream, StreamId, TimeBase, Timestamp,
 };
 use media_io::{ByteReader, MediaSource};
 
@@ -12,6 +12,7 @@ use crate::demuxer::{Demuxer, SeekMode};
 use crate::mp4::boxes::{
     MAX_SAMPLES_PER_TRACK, ParsedMoov, ParsedTrack, parse_ftyp, parse_moov, read_box_header,
 };
+use crate::mp4::fragment::{ParsedMoof, ParsedTrex, parse_moof};
 
 /// Maximum single compressed packet payload (64 MiB) to guard against malformed `stsz`.
 const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
@@ -57,6 +58,7 @@ impl<S: MediaSource> Mp4Demuxer<S> {
 
         let mut format_name: &'static str = "mp4";
         let mut parsed_moov: Option<ParsedMoov> = None;
+        let mut moofs: Vec<ParsedMoof> = Vec::new();
 
         while let Some(hdr) = read_box_header(&mut reader)? {
             let Some(box_end) = hdr.end_offset() else {
@@ -80,20 +82,20 @@ impl<S: MediaSource> Mp4Demuxer<S> {
                 b"moov" => {
                     parsed_moov = Some(parse_moov(&mut reader, box_end)?);
                 }
+                b"moof" => {
+                    moofs.push(parse_moof(&mut reader, hdr.offset, box_end)?);
+                }
                 _ => {}
             }
 
             reader.inner_mut().seek_to(box_end)?;
         }
 
-        let moov = parsed_moov
+        let mut moov = parsed_moov
             .ok_or_else(|| MediaError::InvalidData("MP4/MOV missing moov box".to_owned()))?;
-
-        let container_duration = moov.duration.and_then(|dur| {
-            let tb = TimeBase::new(1, moov.timescale.max(1)).ok()?;
-            let ticks = i64::try_from(dur).ok()?;
-            Timestamp::new(ticks, tb).as_duration()
-        });
+        let mvex = moov.mvex.take();
+        let moov_timescale = moov.timescale.max(1);
+        let moov_duration = moov.duration;
 
         let mut streams = Vec::with_capacity(moov.tracks.len());
         let mut tracks = Vec::with_capacity(moov.tracks.len());
@@ -127,6 +129,16 @@ impl<S: MediaSource> Mp4Demuxer<S> {
                 cursor: 0,
             });
         }
+
+        index_moof_fragments(&moofs, mvex.as_ref(), &mut tracks, &streams)?;
+
+        let container_duration = finalize_durations(
+            &mut streams,
+            &tracks,
+            moov_timescale,
+            moov_duration,
+            mvex.as_ref().and_then(|m| m.fragment_duration),
+        );
 
         let media_info = MediaInfo {
             format_name: format_name.to_owned(),
@@ -393,4 +405,186 @@ fn expand_offsets(track: &ParsedTrack, sample_count: usize) -> Result<Vec<u64>> 
         )));
     }
     Ok(offsets)
+}
+
+fn index_moof_fragments(
+    moofs: &[ParsedMoof],
+    mvex: Option<&crate::mp4::fragment::ParsedMvex>,
+    tracks: &mut [TrackState],
+    streams: &[Stream],
+) -> Result<()> {
+    let trex_map: HashMap<u32, ParsedTrex> = mvex
+        .map(|m| m.trex.iter().map(|t| (t.track_id, *t)).collect())
+        .unwrap_or_default();
+    let mut cur_dts: Vec<i64> = tracks
+        .iter()
+        .map(|t| {
+            t.samples
+                .last()
+                .map_or(0, |s| s.dts.saturating_add(i64::from(s.duration)))
+        })
+        .collect();
+    for moof in moofs {
+        append_moof_samples(moof, tracks, streams, &trex_map, &mut cur_dts)?;
+    }
+    Ok(())
+}
+
+fn append_moof_samples(
+    moof: &ParsedMoof,
+    tracks: &mut [TrackState],
+    streams: &[Stream],
+    trex_map: &HashMap<u32, ParsedTrex>,
+    cur_dts: &mut [i64],
+) -> Result<()> {
+    let mut prev_traf_end: Option<u64> = None;
+
+    for traf in &moof.trafs {
+        let Some(tfhd) = &traf.tfhd else {
+            continue;
+        };
+        let Some(track_idx) = tracks
+            .iter()
+            .position(|t| t.stream_id == StreamId(tfhd.track_id))
+        else {
+            continue;
+        };
+
+        let base_offset = tfhd.base_data_offset.unwrap_or_else(|| {
+            if tfhd.default_base_is_moof {
+                moof.offset
+            } else {
+                prev_traf_end.unwrap_or(moof.offset)
+            }
+        });
+        if let Some(tfdt) = traf.base_media_decode_time {
+            cur_dts[track_idx] = i64::try_from(tfdt)
+                .map_err(|_| MediaError::InvalidTimestamp("tfdt overflow".to_owned()))?;
+        }
+        let trex = trex_map.get(&tfhd.track_id);
+        let is_video = streams[track_idx].media_type == MediaType::Video;
+        let mut run_offset = base_offset;
+
+        for trun in &traf.truns {
+            let new_len = tracks[track_idx]
+                .samples
+                .len()
+                .saturating_add(trun.samples.len());
+            if new_len > MAX_SAMPLES_PER_TRACK {
+                return Err(MediaError::InvalidData(format!(
+                    "fragmented track sample count {new_len} exceeds limit {MAX_SAMPLES_PER_TRACK}"
+                )));
+            }
+
+            let mut sample_offset = if let Some(rel) = trun.data_offset {
+                base_offset
+                    .checked_add_signed(i64::from(rel))
+                    .ok_or_else(|| {
+                        MediaError::InvalidData("trun data_offset underflow/overflow".to_owned())
+                    })?
+            } else {
+                run_offset
+            };
+
+            for (i, entry) in trun.samples.iter().enumerate() {
+                let duration = entry
+                    .duration
+                    .or(tfhd.default_sample_duration)
+                    .or_else(|| trex.map(|t| t.default_sample_duration))
+                    .unwrap_or(0);
+                let size = entry
+                    .size
+                    .or(tfhd.default_sample_size)
+                    .or_else(|| trex.map(|t| t.default_sample_size))
+                    .unwrap_or(0);
+                let flags = entry
+                    .flags
+                    .or(if i == 0 {
+                        trun.first_sample_flags
+                    } else {
+                        None
+                    })
+                    .or(tfhd.default_sample_flags)
+                    .or_else(|| trex.map(|t| t.default_sample_flags))
+                    .unwrap_or(0);
+                let is_keyframe = if is_video {
+                    (flags & 0x0001_0000) == 0 && ((flags >> 24) & 0x3) != 1
+                } else {
+                    (flags & 0x0001_0000) == 0
+                };
+                let dts = cur_dts[track_idx];
+                let pts = dts
+                    .checked_add(entry.cts_offset.unwrap_or(0))
+                    .ok_or_else(|| {
+                        MediaError::InvalidTimestamp("PTS overflow in trun".to_owned())
+                    })?;
+
+                tracks[track_idx].samples.push(SampleEntry {
+                    offset: sample_offset,
+                    size,
+                    dts,
+                    pts,
+                    duration,
+                    is_keyframe,
+                });
+
+                sample_offset = sample_offset.checked_add(u64::from(size)).ok_or_else(|| {
+                    MediaError::InvalidData("fragment sample offset overflow".to_owned())
+                })?;
+                cur_dts[track_idx] = dts.checked_add(i64::from(duration)).ok_or_else(|| {
+                    MediaError::InvalidTimestamp("DTS overflow in trun".to_owned())
+                })?;
+            }
+            run_offset = sample_offset;
+        }
+        prev_traf_end = Some(run_offset);
+    }
+
+    Ok(())
+}
+
+fn finalize_durations(
+    streams: &mut [Stream],
+    tracks: &[TrackState],
+    moov_timescale: u32,
+    moov_duration: Option<u64>,
+    mehd_duration: Option<u64>,
+) -> Option<std::time::Duration> {
+    for (stream, track) in streams.iter_mut().zip(tracks.iter()) {
+        if stream.start_time.is_none() {
+            stream.start_time = track.samples.first().map(|s| s.pts);
+        }
+        if stream.duration.is_none_or(|d| d <= 0) {
+            if let (Some(first), Some(last)) = (track.samples.first(), track.samples.last()) {
+                let span = last
+                    .dts
+                    .saturating_add(i64::from(last.duration))
+                    .saturating_sub(first.dts);
+                if span > 0 {
+                    stream.duration = Some(span);
+                }
+            }
+        }
+    }
+
+    let moov_tb = TimeBase::new(1, moov_timescale).ok()?;
+    let to_dur = |d: u64| {
+        if d == 0 {
+            return None;
+        }
+        Timestamp::new(i64::try_from(d).ok()?, moov_tb).as_duration()
+    };
+
+    moov_duration
+        .and_then(to_dur)
+        .or_else(|| mehd_duration.and_then(to_dur))
+        .or_else(|| {
+            streams
+                .iter()
+                .filter_map(|s| {
+                    let dur = s.duration.filter(|&d| d > 0)?;
+                    Timestamp::new(dur, s.time_base).as_duration()
+                })
+                .max()
+        })
 }

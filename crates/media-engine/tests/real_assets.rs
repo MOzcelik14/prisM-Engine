@@ -379,6 +379,53 @@ fn real_x264_high_320x180_cqm_multiref_mp4_demux_and_decode() {
     );
 }
 
+#[test]
+fn real_fmp4_h264_aac_demux_decode_and_seek() {
+    verify_cabac_mp4_video_frames(
+        "synth_64x64_fmp4_h264_aac.mp4",
+        "synth_64x64_fmp4_h264_aac.yuv",
+        true,
+        8,
+    );
+
+    let mp4_path = asset_path("synth_64x64_fmp4_h264_aac.mp4");
+    if !mp4_path.exists() {
+        return;
+    }
+
+    let src = FileSource::open(&mp4_path).unwrap();
+    let mut session = MediaSession::open_mp4_builtin(src).unwrap();
+    let vid_id = session.media_info().video_streams().next().unwrap().id;
+
+    let mut a_count = 0_usize;
+    loop {
+        match session.next_frame() {
+            Ok((_id, DecodedFrame::Audio(_))) => a_count += 1,
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("fMP4 audio decode failed: {e}"),
+        }
+    }
+    assert!(a_count > 0, "expected decoded AAC frames from fMP4");
+
+    session
+        .seek_keyframe(
+            vid_id,
+            media_core::Timestamp::new(250_000, media_core::TimeBase::MICROSECONDS),
+        )
+        .unwrap();
+    let mut tail_v = 0_usize;
+    loop {
+        match session.next_frame() {
+            Ok((id, DecodedFrame::Video(_))) if id == vid_id => tail_v += 1,
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("fMP4 post-seek decode failed: {e}"),
+        }
+    }
+    assert_eq!(tail_v, 4, "expected 4 video frames in second fMP4 fragment");
+}
+
 fn y_psnr(data: &[u8], stride: usize, ref_y: &[u8]) -> f64 {
     plane_psnr(data, stride, ref_y, 64, 64)
 }

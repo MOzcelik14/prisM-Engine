@@ -6,6 +6,8 @@ use media_core::{
 };
 use media_io::{ByteReader, MediaSource};
 
+use crate::mp4::fragment::{ParsedMvex, parse_mvex};
+
 /// Maximum number of samples per track accepted from `stsz` / `stts` / `stco`
 /// to prevent unbounded memory allocation on malformed files.
 pub const MAX_SAMPLES_PER_TRACK: usize = 10_000_000;
@@ -154,6 +156,7 @@ pub(crate) struct ParsedMoov {
     pub timescale: u32,
     pub duration: Option<u64>,
     pub tracks: Vec<ParsedTrack>,
+    pub mvex: Option<ParsedMvex>,
 }
 
 pub(crate) fn parse_ftyp<S: MediaSource>(reader: &mut ByteReader<S>, end: u64) -> Result<[u8; 4]> {
@@ -193,6 +196,9 @@ pub(crate) fn parse_moov<S: MediaSource>(
             b"trak" => {
                 let track = parse_trak(reader, box_end)?;
                 moov.tracks.push(track);
+            }
+            b"mvex" => {
+                moov.mvex = Some(parse_mvex(reader, box_end)?);
             }
             _ => {}
         }
