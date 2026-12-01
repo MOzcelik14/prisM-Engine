@@ -235,6 +235,90 @@ fn real_x264_h264_aac_mp4_demux_and_decode() {
     }
 }
 
+fn verify_cabac_mp4_video(mp4_name: &str, yuv_name: &str, check_uv: bool) {
+    let mp4_path = asset_path(mp4_name);
+    if !mp4_path.exists() {
+        return;
+    }
+
+    let src = FileSource::open(&mp4_path).unwrap();
+    let mut session = MediaSession::open_mp4_builtin(src).unwrap();
+
+    let mut frames = Vec::new();
+    loop {
+        match session.next_frame() {
+            Ok((_id, DecodedFrame::Video(vf))) => frames.push(vf),
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!(
+                "decode failed on {mp4_name} after {} frames: {e}",
+                frames.len()
+            ),
+        }
+    }
+    assert_eq!(frames.len(), 5);
+
+    let yuv_path = asset_path(yuv_name);
+    if yuv_path.exists() {
+        let ref_yuv = std::fs::read(&yuv_path).unwrap();
+        let frame_bytes = 64 * 64 * 3 / 2;
+        assert_eq!(ref_yuv.len(), 5 * frame_bytes);
+        for (idx, vf) in frames.iter().enumerate() {
+            let off = idx * frame_bytes;
+            let yp = &vf.buffer.planes()[0];
+            let psnr = y_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + 64 * 64]);
+            assert!(
+                psnr > 25.0,
+                "{mp4_name} frame {idx} Y PSNR too low: {psnr:.2} dB"
+            );
+            if check_uv {
+                let up = &vf.buffer.planes()[1];
+                let vp = &vf.buffer.planes()[2];
+                let psnr_u = plane_psnr(
+                    up.data(),
+                    up.stride(),
+                    &ref_yuv[off + 64 * 64..off + 64 * 64 + 32 * 32],
+                    32,
+                    32,
+                );
+                let psnr_v = plane_psnr(
+                    vp.data(),
+                    vp.stride(),
+                    &ref_yuv[off + 64 * 64 + 32 * 32..off + frame_bytes],
+                    32,
+                    32,
+                );
+                assert!(
+                    psnr_u > 25.0,
+                    "{mp4_name} frame {idx} U PSNR too low: {psnr_u:.2} dB"
+                );
+                assert!(
+                    psnr_v > 25.0,
+                    "{mp4_name} frame {idx} V PSNR too low: {psnr_v:.2} dB"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn real_x264_main_cabac_intra_mp4_demux_and_decode() {
+    verify_cabac_mp4_video(
+        "synth_64x64_main_cabac_intra.mp4",
+        "synth_64x64_main_cabac_intra.yuv",
+        true,
+    );
+}
+
+#[test]
+fn real_x264_main_cabac_gop_mp4_demux_and_decode() {
+    verify_cabac_mp4_video(
+        "synth_64x64_main_cabac_gop.mp4",
+        "synth_64x64_main_cabac_gop.yuv",
+        false,
+    );
+}
+
 fn y_psnr(data: &[u8], stride: usize, ref_y: &[u8]) -> f64 {
     plane_psnr(data, stride, ref_y, 64, 64)
 }

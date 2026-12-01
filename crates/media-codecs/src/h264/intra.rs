@@ -321,6 +321,18 @@ pub fn predict_intra_8x8_chroma(
     left: Option<&[u8; 8]>,
     out: &mut [u8; 64],
 ) {
+    predict_intra_8x8_chroma_with_tl(mode, top, left, None, out);
+}
+
+/// Generates an 8x8 4:2:0 chroma intra prediction block with optional `top_left` pixel
+/// (required for full ITU-T H.264 §8.3.4.4 `Plane` prediction).
+pub fn predict_intra_8x8_chroma_with_tl(
+    mode: IntraChromaMode,
+    top: Option<&[u8; 8]>,
+    left: Option<&[u8; 8]>,
+    top_left: Option<u8>,
+    out: &mut [u8; 64],
+) {
     match mode {
         IntraChromaMode::Vertical => {
             if let Some(t) = top {
@@ -341,33 +353,74 @@ pub fn predict_intra_8x8_chroma(
             }
         }
         IntraChromaMode::Dc => {
-            let dc = match (top, left) {
-                (Some(t), Some(l)) => {
-                    let sum: u32 = t.iter().chain(l.iter()).map(|&v| u32::from(v)).sum();
-                    ((sum + 8) >> 4) as u8
-                }
-                (Some(t), None) => {
-                    let sum: u32 = t.iter().map(|&v| u32::from(v)).sum();
-                    ((sum + 4) >> 3) as u8
-                }
-                (None, Some(l)) => {
-                    let sum: u32 = l.iter().map(|&v| u32::from(v)).sum();
-                    ((sum + 4) >> 3) as u8
-                }
+            let avg1 = |s: &[u8]| -> u8 {
+                let sum: u32 = s.iter().map(|&v| u32::from(v)).sum();
+                ((sum + 2) >> 2) as u8
+            };
+            let avg2 = |a: &[u8], b: &[u8]| -> u8 {
+                let sum: u32 = a.iter().chain(b.iter()).map(|&v| u32::from(v)).sum();
+                ((sum + 4) >> 3) as u8
+            };
+            let dc00 = match (top, left) {
+                (Some(t), Some(l)) => avg2(&t[0..4], &l[0..4]),
+                (Some(t), None) => avg1(&t[0..4]),
+                (None, Some(l)) => avg1(&l[0..4]),
                 (None, None) => 128,
             };
-            out.fill(dc);
+            let dc10 = match (top, left) {
+                (Some(t), _) => avg1(&t[4..8]),
+                (None, Some(l)) => avg1(&l[0..4]),
+                (None, None) => 128,
+            };
+            let dc01 = match (top, left) {
+                (_, Some(l)) => avg1(&l[4..8]),
+                (Some(t), None) => avg1(&t[0..4]),
+                (None, None) => 128,
+            };
+            let dc11 = match (top, left) {
+                (Some(t), Some(l)) => avg2(&t[4..8], &l[4..8]),
+                (Some(t), None) => avg1(&t[4..8]),
+                (None, Some(l)) => avg1(&l[4..8]),
+                (None, None) => 128,
+            };
+            for r in 0..4 {
+                out[r * 8..r * 8 + 4].fill(dc00);
+                out[r * 8 + 4..r * 8 + 8].fill(dc10);
+                out[(r + 4) * 8..(r + 4) * 8 + 4].fill(dc01);
+                out[(r + 4) * 8 + 4..(r + 4) * 8 + 8].fill(dc11);
+            }
         }
         IntraChromaMode::Plane => {
-            // Simplified fallback to DC when top_left is not supplied; full plane matches 16x16.
-            let dc = match (top, left) {
-                (Some(t), Some(l)) => {
-                    let sum: u32 = t.iter().chain(l.iter()).map(|&v| u32::from(v)).sum();
-                    ((sum + 8) >> 4) as u8
+            let top_px = top.copied().unwrap_or([128; 8]);
+            let left_px = left.copied().unwrap_or([128; 8]);
+            let tl_px = top_left.unwrap_or(128);
+            let mut h_sum = 0_i32;
+            let mut v_sum = 0_i32;
+            for x in 0..4_usize {
+                let factor = i32::try_from(x + 1).unwrap_or(0);
+                let left_ref = if x == 3 {
+                    i32::from(tl_px)
+                } else {
+                    i32::from(top_px[2 - x])
+                };
+                h_sum += factor * (i32::from(top_px[4 + x]) - left_ref);
+                let top_ref = if x == 3 {
+                    i32::from(tl_px)
+                } else {
+                    i32::from(left_px[2 - x])
+                };
+                v_sum += factor * (i32::from(left_px[4 + x]) - top_ref);
+            }
+            let coeff_a = 16 * (i32::from(top_px[7]) + i32::from(left_px[7]));
+            let coeff_b = (34 * h_sum + 32) >> 6;
+            let coeff_c = (34 * v_sum + 32) >> 6;
+            for y in 0..8_i32 {
+                for x in 0..8_i32 {
+                    let val = (coeff_a + coeff_b * (x - 3) + coeff_c * (y - 3) + 16) >> 5;
+                    let idx = usize::try_from(y * 8 + x).unwrap_or(0);
+                    out[idx] = u8::try_from(val.clamp(0, 255)).unwrap_or(0);
                 }
-                _ => 128,
-            };
-            out.fill(dc);
+            }
         }
     }
 }

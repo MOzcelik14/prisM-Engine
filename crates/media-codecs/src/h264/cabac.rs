@@ -43,18 +43,21 @@ pub struct CabacDecoder<'a> {
 
 impl<'a> CabacDecoder<'a> {
     /// Initializes the CABAC engine from a byte-aligned slice RBSP starting at `byte_pos = 0`.
+    ///
+    /// Reads the initial 9-bit `codIOffset` per ITU-T H.264 §9.3.1.2 and leaves the
+    /// remaining 7 bits of `data[1]` buffered for subsequent renormalization/bypass reads.
     pub fn new(data: &'a [u8]) -> Result<Self> {
         if data.len() < 2 {
             return Err(MediaError::UnexpectedEof);
         }
-        let cod_i_offset = u16::from_be_bytes([data[0], data[1]]);
+        let cod_i_offset = (u16::from(data[0]) << 1) | (u16::from(data[1]) >> 7);
         Ok(Self {
             data,
             byte_pos: 2,
             cod_i_range: 510,
             cod_i_offset,
-            bits_left: 0,
-            bit_buf: 0,
+            bits_left: 7,
+            bit_buf: u16::from(data[1]),
         })
     }
 
@@ -108,6 +111,51 @@ impl<'a> CabacDecoder<'a> {
             self.renormalize()?;
             Ok(0)
         }
+    }
+
+    /// Decodes a `UEGk` (`k = 0` or `k = 3`) bypass suffix (ITU-T H.264 §9.3.2.3).
+    pub fn decode_egk_bypass(&mut self, k: u8) -> Result<u32> {
+        let mut order = u32::from(k);
+        let mut prefix = 0_u32;
+        while self.decode_bypass()? != 0 {
+            prefix = prefix.saturating_add(1_u32 << order);
+            order += 1;
+            if order > 30 {
+                return Err(MediaError::InvalidData(
+                    "CABAC UEGk prefix overflow".to_owned(),
+                ));
+            }
+        }
+        let mut suffix = 0_u32;
+        for _ in 0..order {
+            suffix = (suffix << 1) | u32::from(self.decode_bypass()?);
+        }
+        Ok(prefix.saturating_add(suffix))
+    }
+
+    /// Consumes byte-alignment and `count` raw `I_PCM` bytes after `decode_terminate() == 1`,
+    /// then re-initializes the CABAC engine from the bytes following the `I_PCM` payload.
+    pub fn read_ipcm_and_reinit(&mut self, count: usize) -> Result<&'a [u8]> {
+        // After DecodeTerminate(1), encoder wrote >= (bits_pulled + 1) padded to byte alignment.
+        let pcm_start = if self.bits_left == 0 {
+            self.byte_pos + 1
+        } else {
+            self.byte_pos
+        };
+        let pcm_end = pcm_start
+            .checked_add(count)
+            .ok_or_else(|| MediaError::InvalidData("I_PCM byte offset overflow".to_owned()))?;
+        if pcm_end > self.data.len() {
+            return Err(MediaError::UnexpectedEof);
+        }
+        let pcm_bytes = &self.data[pcm_start..pcm_end];
+        if pcm_end + 2 <= self.data.len() {
+            *self = Self::new(&self.data[pcm_end..])?;
+        } else {
+            self.byte_pos = pcm_end;
+            self.bits_left = 0;
+        }
+        Ok(pcm_bytes)
     }
 
     fn renormalize(&mut self) -> Result<()> {

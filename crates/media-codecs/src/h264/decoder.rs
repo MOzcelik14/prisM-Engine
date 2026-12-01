@@ -8,6 +8,7 @@ use media_video::{PixelFormat, VideoFrame};
 
 use crate::decoder::{DecodedFrame, Decoder};
 use crate::h264::cabac::CabacDecoder;
+use crate::h264::cabac_mb::{decode_cabac_i_slice, decode_cabac_p_slice};
 use crate::h264::deblock::deblock_frame;
 use crate::h264::dpb::DecodedPictureBuffer;
 use crate::h264::macroblock::{MacroblockContext, decode_cavlc_i_macroblock, decode_cavlc_p_slice};
@@ -175,42 +176,11 @@ impl H264Decoder {
             },
         )?;
 
-        if pps.cabac {
-            if slice.slice_type != SliceType::I {
-                return Err(MediaError::UnsupportedFormat(
-                    "CABAC P-slice decoding is not yet implemented".to_owned(),
-                ));
-            }
-            decode_ipcm_cabac(&mut br, &mut frame, mb_w, total_mbs)?;
-        } else {
-            let slice_qp = 26 + pps.pic_init_qp_minus26 + slice.slice_qp_delta;
-            let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
-            mb_ctx.chroma_qp_index_offset = pps.chroma_qp_index_offset;
-            match slice.slice_type {
-                SliceType::I => {
-                    for mb_idx in 0..total_mbs {
-                        decode_cavlc_i_macroblock(&mut br, &mut frame, &mut mb_ctx, mb_idx)?;
-                    }
-                }
-                SliceType::P => {
-                    if self.dpb.is_empty() {
-                        return Err(MediaError::InvalidData(
-                            "P-slice requires a reference frame in DPB".to_owned(),
-                        ));
-                    }
-                    decode_cavlc_p_slice(
-                        &mut br,
-                        &mut frame,
-                        &self.dpb,
-                        slice.num_ref_idx_l0_active_minus1,
-                        &mut mb_ctx,
-                        total_mbs,
-                    )?;
-                }
-                _ => unreachable!(),
-            }
-            deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
-        }
+        let slice_qp = 26 + pps.pic_init_qp_minus26 + slice.slice_qp_delta;
+        let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
+        mb_ctx.chroma_qp_index_offset = pps.chroma_qp_index_offset;
+        self.decode_slice_body(&mut br, &slice, pps, &mut frame, &mut mb_ctx, total_mbs)?;
+        deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
 
         if hdr.nal_ref_idc != 0 {
             let poc =
@@ -220,63 +190,58 @@ impl H264Decoder {
 
         Ok(frame)
     }
-}
 
-fn decode_ipcm_cabac(
-    br: &mut BitReader<'_>,
-    frame: &mut VideoFrame,
-    mb_w: usize,
-    total_mbs: usize,
-) -> Result<()> {
-    br.align_to_byte();
-    let remaining = br.read_aligned_bytes(br.bytes_remaining())?;
-    let mut cabac = CabacDecoder::new(remaining)?;
-    for mb_idx in 0..total_mbs {
-        if cabac.decode_terminate()? != 1 {
-            return Err(MediaError::UnsupportedFormat(
-                "CABAC non-I_PCM macroblock reconstruction not yet implemented".to_owned(),
+    fn decode_slice_body(
+        &self,
+        br: &mut BitReader<'_>,
+        slice: &SliceHeader,
+        pps: &PictureParameterSet,
+        frame: &mut VideoFrame,
+        mb_ctx: &mut MacroblockContext,
+        total_mbs: usize,
+    ) -> Result<()> {
+        if slice.slice_type == SliceType::P && self.dpb.is_empty() {
+            return Err(MediaError::InvalidData(
+                "P-slice requires a reference frame in DPB".to_owned(),
             ));
         }
-        let mut raw = [0_u8; 384];
-        for byte in &mut raw {
-            let mut val = 0_u8;
-            for _ in 0..8 {
-                val = (val << 1) | cabac.decode_bypass()?;
+
+        if pps.cabac {
+            br.align_to_byte();
+            let remaining = br.read_aligned_bytes(br.bytes_remaining())?;
+            let mut cabac = CabacDecoder::new(remaining)?;
+            match slice.slice_type {
+                SliceType::I => decode_cabac_i_slice(&mut cabac, frame, mb_ctx, total_mbs),
+                SliceType::P => decode_cabac_p_slice(
+                    &mut cabac,
+                    frame,
+                    &self.dpb,
+                    slice.num_ref_idx_l0_active_minus1,
+                    slice.cabac_init_idc,
+                    mb_ctx,
+                    total_mbs,
+                ),
+                _ => unreachable!(),
             }
-            *byte = val;
+        } else {
+            match slice.slice_type {
+                SliceType::I => {
+                    for mb_idx in 0..total_mbs {
+                        decode_cavlc_i_macroblock(br, frame, mb_ctx, mb_idx)?;
+                    }
+                    Ok(())
+                }
+                SliceType::P => decode_cavlc_p_slice(
+                    br,
+                    frame,
+                    &self.dpb,
+                    slice.num_ref_idx_l0_active_minus1,
+                    mb_ctx,
+                    total_mbs,
+                ),
+                _ => unreachable!(),
+            }
         }
-        write_ipcm_macroblock(frame, mb_idx, mb_w, &raw);
-    }
-    Ok(())
-}
-
-fn write_ipcm_macroblock(frame: &mut VideoFrame, mb_idx: usize, mb_w: usize, raw: &[u8]) {
-    let mb_x = mb_idx % mb_w;
-    let mb_y = mb_idx / mb_w;
-    let planes = frame.buffer.planes_mut();
-
-    let y_stride = planes[0].stride();
-    let y_data = planes[0].data_mut();
-    for row in 0..16 {
-        let dst = (mb_y * 16 + row) * y_stride + mb_x * 16;
-        let src = row * 16;
-        y_data[dst..dst + 16].copy_from_slice(&raw[src..src + 16]);
-    }
-
-    let u_stride = planes[1].stride();
-    let u_data = planes[1].data_mut();
-    for row in 0..8 {
-        let dst = (mb_y * 8 + row) * u_stride + mb_x * 8;
-        let src = 256 + row * 8;
-        u_data[dst..dst + 8].copy_from_slice(&raw[src..src + 8]);
-    }
-
-    let v_stride = planes[2].stride();
-    let v_data = planes[2].data_mut();
-    for row in 0..8 {
-        let dst = (mb_y * 8 + row) * v_stride + mb_x * 8;
-        let src = 320 + row * 8;
-        v_data[dst..dst + 8].copy_from_slice(&raw[src..src + 8]);
     }
 }
 

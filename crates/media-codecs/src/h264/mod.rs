@@ -1,6 +1,8 @@
 //! H.264/AVC bitstream syntax, NAL unit parsing, and CABAC arithmetic decoding.
 
 pub mod cabac;
+pub mod cabac_mb;
+pub mod cabac_tables;
 pub mod cavlc;
 pub mod cavlc_tables;
 pub mod deblock;

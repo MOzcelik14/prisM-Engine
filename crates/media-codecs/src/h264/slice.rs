@@ -55,6 +55,8 @@ pub struct SliceHeader {
     pub slice_qp_delta: i32,
     /// `num_ref_idx_l0_active_minus1` (defaulting to PPS `num_ref_idx_l0_default_active_minus1`).
     pub num_ref_idx_l0_active_minus1: u32,
+    /// `cabac_init_idc` (`0..=2`, present in P/B CABAC slices; `0` otherwise).
+    pub cabac_init_idc: u8,
 }
 
 impl SliceHeader {
@@ -112,6 +114,7 @@ impl SliceHeader {
             pic_order_cnt_lsb,
             slice_qp_delta: 0,
             num_ref_idx_l0_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
+            cabac_init_idc: 0,
         })
     }
 
@@ -137,12 +140,13 @@ impl SliceHeader {
             let _redundant_pic_cnt = br.read_ue()?;
         }
 
+        let mut num_ref_l1_active_minus1 = pps.num_ref_idx_l1_default_active_minus1;
         if matches!(hdr.slice_type, SliceType::P | SliceType::Sp | SliceType::B) {
             let num_ref_idx_active_override_flag = br.read_bit()?;
             if num_ref_idx_active_override_flag {
                 hdr.num_ref_idx_l0_active_minus1 = br.read_ue()?;
                 if hdr.slice_type == SliceType::B {
-                    let _l1 = br.read_ue()?;
+                    num_ref_l1_active_minus1 = br.read_ue()?;
                 }
             }
         }
@@ -156,6 +160,27 @@ impl SliceHeader {
                 }
                 let _ = br.read_ue()?;
             }
+        }
+        if hdr.slice_type == SliceType::B && br.read_bit()? {
+            loop {
+                let idc = br.read_ue()?;
+                if idc == 3 {
+                    break;
+                }
+                let _ = br.read_ue()?;
+            }
+        }
+
+        // pred_weight_table() (ITU-T H.264 §7.3.3.2)
+        if (pps.weighted_pred_flag && matches!(hdr.slice_type, SliceType::P | SliceType::Sp))
+            || (pps.weighted_bipred_idc == 1 && hdr.slice_type == SliceType::B)
+        {
+            skip_pred_weight_table(
+                br,
+                hdr.slice_type,
+                hdr.num_ref_idx_l0_active_minus1,
+                num_ref_l1_active_minus1,
+            )?;
         }
 
         if nal_ref_idc != 0 {
@@ -185,6 +210,16 @@ impl SliceHeader {
             }
         }
 
+        if pps.cabac && !matches!(hdr.slice_type, SliceType::I | SliceType::Si) {
+            let init_idc = br.read_ue()?;
+            if init_idc > 2 {
+                return Err(MediaError::InvalidData(format!(
+                    "invalid H.264 cabac_init_idc {init_idc} (expected 0..=2)"
+                )));
+            }
+            hdr.cabac_init_idc = u8::try_from(init_idc).unwrap_or(0);
+        }
+
         hdr.slice_qp_delta = br.read_se()?;
 
         if pps.deblocking_filter_control_present_flag {
@@ -197,4 +232,41 @@ impl SliceHeader {
 
         Ok(hdr)
     }
+}
+
+fn skip_pred_weight_table(
+    br: &mut BitReader<'_>,
+    slice_type: SliceType,
+    l0_active_minus1: u32,
+    l1_active_minus1: u32,
+) -> Result<()> {
+    let _luma_log2_weight_denom = br.read_ue()?;
+    let _chroma_log2_weight_denom = br.read_ue()?;
+    for _ in 0..=l0_active_minus1 {
+        if br.read_bit()? {
+            let _luma_weight = br.read_se()?;
+            let _luma_offset = br.read_se()?;
+        }
+        if br.read_bit()? {
+            for _ in 0..2 {
+                let _chroma_weight = br.read_se()?;
+                let _chroma_offset = br.read_se()?;
+            }
+        }
+    }
+    if slice_type == SliceType::B {
+        for _ in 0..=l1_active_minus1 {
+            if br.read_bit()? {
+                let _luma_weight = br.read_se()?;
+                let _luma_offset = br.read_se()?;
+            }
+            if br.read_bit()? {
+                for _ in 0..2 {
+                    let _chroma_weight = br.read_se()?;
+                    let _chroma_offset = br.read_se()?;
+                }
+            }
+        }
+    }
+    Ok(())
 }

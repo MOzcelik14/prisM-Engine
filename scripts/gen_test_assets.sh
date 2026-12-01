@@ -42,5 +42,23 @@ ffmpeg -y -v error \
 ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_h264_aac.mp4" \
   -f f32le -acodec pcm_f32le "$OUT_DIR/synth_64x64_h264_aac.f32"
 
+# 5. 64x64 Main Profile CABAC all-IDR MP4 + reference YUV420p
+ffmpeg -y -v error \
+  -f lavfi -i "testsrc2=s=64x64:d=0.2:r=25" \
+  -c:v libx264 -profile:v main -level 3.0 -pix_fmt yuv420p -g 1 -crf 18 \
+  "$OUT_DIR/synth_64x64_main_cabac_intra.mp4"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_main_cabac_intra.mp4" \
+  -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_main_cabac_intra.yuv"
+
+# 6. 64x64 Main Profile CABAC GOP (I + P frames) MP4 + reference YUV420p
+ffmpeg -y -v error \
+  -f lavfi -i "testsrc2=s=64x64:d=0.2:r=25" \
+  -c:v libx264 -profile:v main -level 3.0 -pix_fmt yuv420p -g 5 -bf 0 -weightp 0 -crf 20 \
+  "$OUT_DIR/synth_64x64_main_cabac_gop.mp4"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_main_cabac_gop.mp4" \
+  -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_main_cabac_gop.yuv"
+
 echo "Generated test assets in $OUT_DIR:"
 ls -lh "$OUT_DIR"

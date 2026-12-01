@@ -14,14 +14,14 @@ use crate::h264::cavlc::decode_cavlc_block;
 use crate::h264::dpb::DecodedPictureBuffer;
 use crate::h264::intra::{
     Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
-    predict_intra_4x4, predict_intra_8x8_chroma, predict_intra_16x16,
+    predict_intra_4x4, predict_intra_8x8_chroma_with_tl, predict_intra_16x16,
 };
 use crate::h264::transform::{
     dequant_4x4, dequant_chroma_dc, hadamard_2x2, hadamard_4x4, idct_4x4,
 };
 
 /// ITU-T H.264 Fig. 6-14: 4x4 luma block index (`0..16`) -> pixel `(x, y)` inside a 16x16 MB.
-const LUMA_4X4_POS: [(usize, usize); 16] = [
+pub(crate) const LUMA_4X4_POS: [(usize, usize); 16] = [
     (0, 0),
     (4, 0),
     (0, 4),
@@ -41,11 +41,11 @@ const LUMA_4X4_POS: [(usize, usize); 16] = [
 ];
 
 /// Reverse lookup: `(bx, by)` in `0..4` -> 4x4 block index `0..16`.
-const LUMA_4X4_IDX: [[usize; 4]; 4] =
+pub(crate) const LUMA_4X4_IDX: [[usize; 4]; 4] =
     [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
 
 /// 4x4 chroma block index (`0..4`) -> pixel `(x, y)` inside an 8x8 chroma block.
-const CHROMA_4X4_POS: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
+pub(crate) const CHROMA_4X4_POS: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
 
 /// ITU-T H.264 Table 9-4: `me(v)` mapping for `coded_block_pattern` in `Intra_4x4` macroblocks.
 const INTRA_4X4_CBP_MAP: [u8; 48] = [
@@ -55,11 +55,11 @@ const INTRA_4X4_CBP_MAP: [u8; 48] = [
 
 /// Per-frame macroblock neighbor state for `nC` and `Intra_4x4` mode prediction.
 pub struct MacroblockContext {
-    mb_w: usize,
+    pub(crate) mb_w: usize,
     nz_luma: Vec<[u8; 16]>,
     nz_cb: Vec<[u8; 4]>,
     nz_cr: Vec<[u8; 4]>,
-    intra4x4_modes: Vec<[Intra4x4Mode; 16]>,
+    pub(crate) intra4x4_modes: Vec<[Intra4x4Mode; 16]>,
     /// Per-macroblock QP for deblocking.
     pub mb_qps: Vec<u8>,
     /// Whether each macroblock was intra-coded (for deblocking `bS`).
@@ -72,7 +72,7 @@ pub struct MacroblockContext {
     ref_grid: Vec<[i8; 16]>,
     /// `chroma_qp_index_offset` from active PPS.
     pub chroma_qp_index_offset: i32,
-    qp: i32,
+    pub(crate) qp: i32,
 }
 
 impl MacroblockContext {
@@ -96,7 +96,7 @@ impl MacroblockContext {
         }
     }
 
-    fn chroma_qp(&self, qp_y: u8) -> u8 {
+    pub(crate) fn chroma_qp(&self, qp_y: u8) -> u8 {
         const CHROMA_QP_TABLE: [u8; 22] = [
             29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
         ];
@@ -109,7 +109,7 @@ impl MacroblockContext {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set_rect_mv(
+    pub(crate) fn set_rect_mv(
         &mut self,
         mb_x: usize,
         mb_y: usize,
@@ -129,6 +129,10 @@ impl MacroblockContext {
             }
         }
         self.mvs[mb_idx] = mv;
+    }
+
+    pub(crate) fn ref_at_4x4(&self, x4: isize, y4: isize) -> Option<i8> {
+        self.get_4x4_mv_ref(x4, y4).map(|(_, r)| r)
     }
 
     fn get_4x4_mv_ref(&self, x4: isize, y4: isize) -> Option<((i32, i32), i8)> {
@@ -176,7 +180,7 @@ impl MacroblockContext {
         }
     }
 
-    fn predict_mv_4x4(
+    pub(crate) fn predict_mv_4x4(
         &self,
         mb_x: usize,
         mb_y: usize,
@@ -213,7 +217,7 @@ impl MacroblockContext {
         (median3(va.0, vb.0, vc.0), median3(va.1, vb.1, vc.1))
     }
 
-    fn predict_mv_pskip(&self, mb_x: usize, mb_y: usize) -> (i32, i32) {
+    pub(crate) fn predict_mv_pskip(&self, mb_x: usize, mb_y: usize) -> (i32, i32) {
         let x4 = (mb_x * 4) as isize;
         let y4 = (mb_y * 4) as isize;
         let a = self.get_4x4_mv_ref(x4 - 1, y4);
@@ -230,7 +234,13 @@ impl MacroblockContext {
         }
     }
 
-    fn predict_mv_16x8(&self, mb_x: usize, mb_y: usize, part: usize, cur_ref: i8) -> (i32, i32) {
+    pub(crate) fn predict_mv_16x8(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+        part: usize,
+        cur_ref: i8,
+    ) -> (i32, i32) {
         let x4 = (mb_x * 4) as isize;
         let y4 = (mb_y * 4 + part * 2) as isize;
         if part == 0 {
@@ -250,7 +260,13 @@ impl MacroblockContext {
         }
     }
 
-    fn predict_mv_8x16(&self, mb_x: usize, mb_y: usize, part: usize, cur_ref: i8) -> (i32, i32) {
+    pub(crate) fn predict_mv_8x16(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+        part: usize,
+        cur_ref: i8,
+    ) -> (i32, i32) {
         let x4 = (mb_x * 4 + part * 2) as isize;
         let y4 = (mb_y * 4) as isize;
         if part == 0 {
@@ -318,7 +334,12 @@ impl MacroblockContext {
         combine_nc(left_nz, top_nz)
     }
 
-    fn predicted_intra4x4_mode(&self, mb_x: usize, mb_y: usize, blk_idx: usize) -> Intra4x4Mode {
+    pub(crate) fn predicted_intra4x4_mode(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+        blk_idx: usize,
+    ) -> Intra4x4Mode {
         let (px, py) = LUMA_4X4_POS[blk_idx];
         let bx = px / 4;
         let by = py / 4;
@@ -366,7 +387,7 @@ fn read_te(br: &mut BitReader<'_>, max: u32) -> Result<u32> {
     }
 }
 
-fn resolve_ref_l0(dpb: &DecodedPictureBuffer, ref_idx: u32) -> Result<&VideoFrame> {
+pub(crate) fn resolve_ref_l0(dpb: &DecodedPictureBuffer, ref_idx: u32) -> Result<&VideoFrame> {
     dpb.get_ref_l0(ref_idx as usize)
         .map(|r| &r.frame)
         .ok_or_else(|| {
@@ -588,7 +609,7 @@ fn decode_p8x8(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn copy_mc_rect(
+pub(crate) fn copy_mc_rect(
     ref_frame: &VideoFrame,
     dst: &mut VideoFrame,
     dst_x: usize,
@@ -644,7 +665,7 @@ fn copy_mc_rect(
     }
 }
 
-fn copy_mc_16x16(
+pub(crate) fn copy_mc_16x16(
     ref_frame: &VideoFrame,
     dst: &mut VideoFrame,
     mb_x: usize,
@@ -1060,9 +1081,15 @@ fn decode_chroma_8x8(
     }
 
     for (plane_idx, (dc, ac)) in [(1, (&dc_cb, &ac_cb)), (2, (&dc_cr, &ac_cr))] {
-        let (top_buf, left_buf) = read_chroma_neighbors(frame, plane_idx, mb_x, mb_y);
+        let (top_buf, left_buf, tl) = read_chroma_neighbors(frame, plane_idx, mb_x, mb_y);
         let mut pred = [0_u8; 64];
-        predict_intra_8x8_chroma(chroma_mode, top_buf.as_ref(), left_buf.as_ref(), &mut pred);
+        predict_intra_8x8_chroma_with_tl(
+            chroma_mode,
+            top_buf.as_ref(),
+            left_buf.as_ref(),
+            tl,
+            &mut pred,
+        );
 
         let mut recon = pred;
         for blk_idx in 0..4 {
@@ -1086,7 +1113,7 @@ fn decode_chroma_8x8(
     Ok(())
 }
 
-fn parse_chroma_mode(raw: u32) -> Result<IntraChromaMode> {
+pub(crate) fn parse_chroma_mode(raw: u32) -> Result<IntraChromaMode> {
     match raw {
         0 => Ok(IntraChromaMode::Dc),
         1 => Ok(IntraChromaMode::Horizontal),
@@ -1098,7 +1125,7 @@ fn parse_chroma_mode(raw: u32) -> Result<IntraChromaMode> {
     }
 }
 
-const fn intra4x4_from_u8(raw: u8) -> Intra4x4Mode {
+pub(crate) const fn intra4x4_from_u8(raw: u8) -> Intra4x4Mode {
     match raw {
         0 => Intra4x4Mode::Vertical,
         1 => Intra4x4Mode::Horizontal,
@@ -1112,7 +1139,7 @@ const fn intra4x4_from_u8(raw: u8) -> Intra4x4Mode {
     }
 }
 
-fn read_16x16_neighbors(
+pub(crate) fn read_16x16_neighbors(
     frame: &VideoFrame,
     mb_x: usize,
     mb_y: usize,
@@ -1156,7 +1183,7 @@ type FourByFourNeighbors = (
     Option<u8>,
 );
 
-fn read_4x4_neighbors(
+pub(crate) fn read_4x4_neighbors(
     frame: &VideoFrame,
     x0: usize,
     y0: usize,
@@ -1205,12 +1232,12 @@ fn read_4x4_neighbors(
     (top, top_right, left, tl)
 }
 
-fn read_chroma_neighbors(
+pub(crate) fn read_chroma_neighbors(
     frame: &VideoFrame,
     plane_idx: usize,
     mb_x: usize,
     mb_y: usize,
-) -> (Option<[u8; 8]>, Option<[u8; 8]>) {
+) -> (Option<[u8; 8]>, Option<[u8; 8]>, Option<u8>) {
     let plane = &frame.buffer.planes()[plane_idx];
     let stride = plane.stride();
     let data = plane.data();
@@ -1234,10 +1261,16 @@ fn read_chroma_neighbors(
         None
     };
 
-    (top, left)
+    let tl = if mb_x > 0 && mb_y > 0 {
+        Some(data[(mb_y * 8 - 1) * stride + (mb_x * 8 - 1)])
+    } else {
+        None
+    };
+
+    (top, left, tl)
 }
 
-fn write_luma_16x16(frame: &mut VideoFrame, mb_x: usize, mb_y: usize, src: &[u8; 256]) {
+pub(crate) fn write_luma_16x16(frame: &mut VideoFrame, mb_x: usize, mb_y: usize, src: &[u8; 256]) {
     let plane = &mut frame.buffer.planes_mut()[0];
     let stride = plane.stride();
     let data = plane.data_mut();
@@ -1247,7 +1280,7 @@ fn write_luma_16x16(frame: &mut VideoFrame, mb_x: usize, mb_y: usize, src: &[u8;
     }
 }
 
-fn write_chroma_8x8(
+pub(crate) fn write_chroma_8x8(
     frame: &mut VideoFrame,
     plane_idx: usize,
     mb_x: usize,
@@ -1263,7 +1296,7 @@ fn write_chroma_8x8(
     }
 }
 
-fn write_ipcm_mb(frame: &mut VideoFrame, mb_x: usize, mb_y: usize, raw: &[u8]) {
+pub(crate) fn write_ipcm_mb(frame: &mut VideoFrame, mb_x: usize, mb_y: usize, raw: &[u8]) {
     let planes = frame.buffer.planes_mut();
 
     let y_stride = planes[0].stride();
