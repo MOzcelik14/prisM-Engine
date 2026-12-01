@@ -4,7 +4,7 @@ use media_core::{MediaError, Result};
 use media_io::BitReader;
 
 use crate::h264::nal::remove_emulation_prevention_bytes;
-use crate::h264::sps::skip_scaling_list;
+use crate::h264::scaling::{RawScalingMatrices, parse_scaling_list_4x4, parse_scaling_list_8x8};
 
 /// Parsed H.264 Picture Parameter Set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,8 @@ pub struct PictureParameterSet {
     pub transform_8x8_mode_flag: bool,
     /// High Profile `second_chroma_qp_index_offset` (defaults to `chroma_qp_index_offset`).
     pub second_chroma_qp_index_offset: i32,
+    /// Signaled High Profile scaling matrices (`pic_scaling_matrix_present_flag`).
+    pub(crate) scaling_matrices: RawScalingMatrices,
 }
 
 impl PictureParameterSet {
@@ -85,22 +87,30 @@ impl PictureParameterSet {
         let constrained_intra_pred_flag = br.read_bit()?;
         let redundant_pic_cnt_present_flag = br.read_bit()?;
 
-        let (transform_8x8_mode_flag, second_chroma_qp_index_offset) =
+        let (transform_8x8_mode_flag, second_chroma_qp_index_offset, scaling_matrices) =
             if more_rbsp_data(&rbsp, br.bits_remaining()) {
                 let transform_8x8 = br.read_bit()?;
-                if br.read_bit()? {
+                let pic_scaling_matrix_present_flag = br.read_bit()?;
+                let mut scaling = RawScalingMatrices {
+                    present: pic_scaling_matrix_present_flag,
+                    ..RawScalingMatrices::default()
+                };
+                if pic_scaling_matrix_present_flag {
                     let count = 6 + if transform_8x8 { 2 } else { 0 };
                     for idx in 0..count {
                         if br.read_bit()? {
-                            let size = if idx < 6 { 16 } else { 64 };
-                            skip_scaling_list(&mut br, size)?;
+                            if idx < 6 {
+                                scaling.lists_4x4[idx] = parse_scaling_list_4x4(&mut br)?;
+                            } else {
+                                scaling.lists_8x8[idx - 6] = parse_scaling_list_8x8(&mut br)?;
+                            }
                         }
                     }
                 }
                 let second_chroma = br.read_se()?;
-                (transform_8x8, second_chroma)
+                (transform_8x8, second_chroma, scaling)
             } else {
-                (false, chroma_qp_index_offset)
+                (false, chroma_qp_index_offset, RawScalingMatrices::default())
             };
 
         Ok(Self {
@@ -121,6 +131,7 @@ impl PictureParameterSet {
             redundant_pic_cnt_present_flag,
             transform_8x8_mode_flag,
             second_chroma_qp_index_offset,
+            scaling_matrices,
         })
     }
 }

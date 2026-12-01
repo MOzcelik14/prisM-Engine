@@ -13,6 +13,7 @@ pub mod intra;
 pub mod macroblock;
 pub mod nal;
 pub mod pps;
+pub mod scaling;
 pub mod slice;
 pub mod sps;
 pub mod transform;
@@ -33,8 +34,11 @@ pub use nal::{
     split_avcc_nalus,
 };
 pub use pps::PictureParameterSet;
+pub use scaling::ScalingLists;
 pub use slice::{SliceHeader, SliceType};
 pub use sps::SequenceParameterSet;
 pub use transform::{
-    ZIGZAG_8X8, dequant_4x4, dequant_8x8, hadamard_2x2, hadamard_4x4, idct_4x4, idct_8x8,
+    ZIGZAG_8X8, dequant_4x4, dequant_4x4_scaled, dequant_8x8, dequant_8x8_scaled,
+    dequant_chroma_dc_scaled, dequant_luma_dc_scaled, hadamard_2x2, hadamard_4x4, idct_4x4,
+    idct_8x8,
 };

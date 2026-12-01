@@ -78,5 +78,14 @@ ffmpeg -y -v error \
 ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_high_default.mp4" \
   -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_high_default.yuv"
 
+# 9. 320x180 (non-mod16 cropped) High Profile x264 with JVT custom scaling lists + multi-ref B-pyramid
+ffmpeg -y -v error \
+  -f lavfi -i "testsrc2=s=320x180:d=0.48:r=25" \
+  -c:v libx264 -pix_fmt yuv420p -g 12 -bf 2 -crf 22 -x264-params "cqm=jvt:ref=3:b-pyramid=normal" \
+  "$OUT_DIR/synth_320x180_high_cqm_multiref.mp4"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_320x180_high_cqm_multiref.mp4" \
+  -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_320x180_high_cqm_multiref.yuv"
+
 echo "Generated test assets in $OUT_DIR:"
 ls -lh "$OUT_DIR"

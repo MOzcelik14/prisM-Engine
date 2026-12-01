@@ -245,6 +245,17 @@ fn verify_cabac_mp4_video_frames(
     check_uv: bool,
     expected_frames: usize,
 ) {
+    verify_cabac_mp4_video_dims(mp4_name, yuv_name, check_uv, expected_frames, 64, 64);
+}
+
+fn verify_cabac_mp4_video_dims(
+    mp4_name: &str,
+    yuv_name: &str,
+    check_uv: bool,
+    expected_frames: usize,
+    width: u32,
+    height: u32,
+) {
     let mp4_path = asset_path(mp4_name);
     if !mp4_path.exists() {
         return;
@@ -267,15 +278,23 @@ fn verify_cabac_mp4_video_frames(
     }
     assert_eq!(frames.len(), expected_frames);
 
+    let w = usize::try_from(width).unwrap();
+    let h = usize::try_from(height).unwrap();
+    let y_bytes = w * h;
+    let c_w = w / 2;
+    let c_h = h / 2;
+    let c_bytes = c_w * c_h;
     let yuv_path = asset_path(yuv_name);
     if yuv_path.exists() {
         let ref_yuv = std::fs::read(&yuv_path).unwrap();
-        let frame_bytes = 64 * 64 * 3 / 2;
+        let frame_bytes = y_bytes + 2 * c_bytes;
         assert_eq!(ref_yuv.len(), expected_frames * frame_bytes);
         for (idx, vf) in frames.iter().enumerate() {
+            assert_eq!(vf.width, width);
+            assert_eq!(vf.height, height);
             let off = idx * frame_bytes;
             let yp = &vf.buffer.planes()[0];
-            let psnr = y_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + 64 * 64]);
+            let psnr = plane_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + y_bytes], w, h);
             assert!(
                 psnr > 25.0,
                 "{mp4_name} frame {idx} Y PSNR too low: {psnr:.2} dB"
@@ -286,16 +305,16 @@ fn verify_cabac_mp4_video_frames(
                 let psnr_u = plane_psnr(
                     up.data(),
                     up.stride(),
-                    &ref_yuv[off + 64 * 64..off + 64 * 64 + 32 * 32],
-                    32,
-                    32,
+                    &ref_yuv[off + y_bytes..off + y_bytes + c_bytes],
+                    c_w,
+                    c_h,
                 );
                 let psnr_v = plane_psnr(
                     vp.data(),
                     vp.stride(),
-                    &ref_yuv[off + 64 * 64 + 32 * 32..off + frame_bytes],
-                    32,
-                    32,
+                    &ref_yuv[off + y_bytes + c_bytes..off + frame_bytes],
+                    c_w,
+                    c_h,
                 );
                 assert!(
                     psnr_u > 25.0,
@@ -345,6 +364,18 @@ fn real_x264_high_default_mp4_demux_and_decode() {
         "synth_64x64_high_default.yuv",
         true,
         8,
+    );
+}
+
+#[test]
+fn real_x264_high_320x180_cqm_multiref_mp4_demux_and_decode() {
+    verify_cabac_mp4_video_dims(
+        "synth_320x180_high_cqm_multiref.mp4",
+        "synth_320x180_high_cqm_multiref.yuv",
+        true,
+        12,
+        320,
+        180,
     );
 }
 

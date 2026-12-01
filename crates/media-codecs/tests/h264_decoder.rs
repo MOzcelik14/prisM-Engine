@@ -3,7 +3,8 @@
 use media_codecs::h264::{
     DecodedPictureBuffer, Intra4x4Mode, Intra4x4Neighbors, Intra8x8Neighbors, Intra16x16Mode,
     Intra16x16Neighbors, IntraChromaMode, ZIGZAG_8X8, deblock_frame, decode_cavlc_block,
-    dequant_4x4, dequant_8x8, hadamard_2x2, hadamard_4x4, idct_4x4, idct_8x8, mc_chroma_block,
+    dequant_4x4, dequant_4x4_scaled, dequant_8x8, dequant_8x8_scaled, dequant_chroma_dc_scaled,
+    dequant_luma_dc_scaled, hadamard_2x2, hadamard_4x4, idct_4x4, idct_8x8, mc_chroma_block,
     mc_luma_block, predict_intra_4x4, predict_intra_8x8, predict_intra_8x8_chroma,
     predict_intra_16x16, register_builtin_decoders,
 };
@@ -142,6 +143,59 @@ fn high_profile_8x8_transforms_and_intra() {
     predict_intra_8x8(Intra4x4Mode::DiagonalDownLeft, &nbr_ddl, &mut out);
     assert_eq!(out[0], 20);
     assert_eq!(out[63], 60);
+}
+
+#[test]
+fn scaling_lists_dequant_and_dc_scaling() {
+    let flat_4 = [16_u8; 16];
+    let flat_8 = [16_u8; 64];
+    for qp in [0_u8, 18, 24, 36, 51] {
+        let mut coeffs = [0_i32; 16];
+        for (i, slot) in coeffs.iter_mut().enumerate() {
+            let v = i32::try_from(i).unwrap();
+            *slot = if i % 2 == 0 { v + 1 } else { -v };
+        }
+        let mut expected = coeffs;
+        let mut actual = coeffs;
+        dequant_4x4(&mut expected, qp, false);
+        dequant_4x4_scaled(&mut actual, qp, false, &flat_4);
+        assert_eq!(actual, expected);
+
+        let mut c8 = [0_i32; 64];
+        for (i, slot) in c8.iter_mut().enumerate() {
+            *slot = (i32::try_from(i).unwrap() % 7) - 3;
+        }
+        let mut exp8 = c8;
+        let mut act8 = c8;
+        dequant_8x8(&mut exp8, qp);
+        dequant_8x8_scaled(&mut act8, qp, &flat_8);
+        assert_eq!(act8, exp8);
+    }
+
+    let double_4 = [32_u8; 16];
+    let mut c4_a = [1_i32; 16];
+    let mut c4_b = [1_i32; 16];
+    dequant_4x4_scaled(&mut c4_a, 24, false, &flat_4);
+    dequant_4x4_scaled(&mut c4_b, 24, false, &double_4);
+    assert_eq!(c4_a[0], 160);
+    assert_eq!(c4_b[0], 320);
+
+    let double_8 = [32_u8; 64];
+    let mut c8_b = [1_i32; 64];
+    dequant_8x8_scaled(&mut c8_b, 36, &double_8);
+    assert_eq!(c8_b[0], 640);
+
+    let mut luma_dc_36 = [1_i32; 16];
+    dequant_luma_dc_scaled(&mut luma_dc_36, 36, 16);
+    assert_eq!(luma_dc_36[0], 160);
+
+    let mut luma_dc_24 = [1_i32; 16];
+    dequant_luma_dc_scaled(&mut luma_dc_24, 24, 16);
+    assert_eq!(luma_dc_24[0], 40);
+
+    let mut chroma_dc_0 = [2_i32; 4];
+    dequant_chroma_dc_scaled(&mut chroma_dc_0, 0, 16);
+    assert_eq!(chroma_dc_0[0], 10);
 }
 
 #[test]

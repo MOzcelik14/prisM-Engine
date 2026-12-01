@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use media_core::{CodecId, CodecParameters, FrameInfo, MediaError, Packet, Result};
 use media_io::BitReader;
-use media_video::{PixelFormat, VideoFrame};
+use media_video::{PixelFormat, Plane, VideoFrame};
 
 use crate::decoder::{DecodedFrame, Decoder};
 use crate::h264::cabac::CabacDecoder;
@@ -19,6 +19,7 @@ use crate::h264::nal::{
     split_avcc_nalus,
 };
 use crate::h264::pps::PictureParameterSet;
+use crate::h264::scaling::resolve_scaling_lists;
 use crate::h264::slice::{SliceHeader, SliceType};
 use crate::h264::sps::SequenceParameterSet;
 use crate::registry::{CodecCapabilities, CodecDescriptor, CodecRegistry};
@@ -210,8 +211,14 @@ impl H264Decoder {
         let rbsp = remove_emulation_prevention_bytes(nal_payload);
         let mut br = BitReader::new(&rbsp);
 
-        let pps = self.pps.values().next().ok_or_else(|| {
-            MediaError::InvalidData("missing active PPS for H.264 slice".to_owned())
+        let pps_id = {
+            let mut peek = BitReader::new(&rbsp);
+            let _first_mb = peek.read_ue()?;
+            let _slice_type = peek.read_ue()?;
+            peek.read_ue()?
+        };
+        let pps = self.pps.get(&pps_id).ok_or_else(|| {
+            MediaError::InvalidData(format!("missing active PPS {pps_id} for H.264 slice"))
         })?;
         let sps = self.sps.get(&pps.sps_id).ok_or_else(|| {
             MediaError::InvalidData(format!("missing SPS {} referenced by PPS", pps.sps_id))
@@ -261,6 +268,13 @@ impl H264Decoder {
         let transform_8x8_mode_flag = pps.transform_8x8_mode_flag;
         let chroma_qp_index_offset = pps.chroma_qp_index_offset;
         let second_chroma_qp_index_offset = pps.second_chroma_qp_index_offset;
+        let scaling_lists = resolve_scaling_lists(&sps.scaling_matrices, &pps.scaling_matrices);
+        let crop = sps.crop;
+        let crop_frame_unit = if sps.frame_mbs_only_flag {
+            1_u32
+        } else {
+            2_u32
+        };
 
         let cur_poc = self.compute_poc(poc_type, log2_poc_lsb, &slice, hdr.nal_ref_idc != 0);
         let cfg = SliceDecodeCfg {
@@ -276,6 +290,7 @@ impl H264Decoder {
         let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
         mb_ctx.chroma_qp_index_offset = chroma_qp_index_offset;
         mb_ctx.second_chroma_qp_index_offset = second_chroma_qp_index_offset;
+        mb_ctx.scaling_lists = scaling_lists;
         self.decode_slice_body(&mut br, &slice, &cfg, &mut frame, &mut mb_ctx)?;
         deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
 
@@ -288,7 +303,8 @@ impl H264Decoder {
             );
         }
 
-        self.enqueue_decoded_frame(cur_poc, poc_type, max_ref_frames, frame);
+        let out_frame = crop_yuv420p_frame(frame, crop, crop_frame_unit, width, height)?;
+        self.enqueue_decoded_frame(cur_poc, poc_type, max_ref_frames, out_frame);
         Ok(())
     }
 
@@ -443,4 +459,67 @@ impl Decoder for H264Decoder {
         self.prev_poc_lsb = 0;
         self.flushed = false;
     }
+}
+
+fn crop_yuv420p_frame(
+    frame: VideoFrame,
+    crop: (u32, u32, u32, u32),
+    frame_unit: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<VideoFrame> {
+    if crop == (0, 0, 0, 0) && frame.width == out_w && frame.height == out_h {
+        return Ok(frame);
+    }
+
+    let mut out = VideoFrame::allocate(out_w, out_h, PixelFormat::Yuv420p, frame.info)?;
+    let left_c = usize::try_from(crop.0).unwrap_or(usize::MAX);
+    let top_c = usize::try_from(crop.2.saturating_mul(frame_unit)).unwrap_or(usize::MAX);
+    let left_y = left_c.saturating_mul(2);
+    let top_y = top_c.saturating_mul(2);
+    let w_y = usize::try_from(out_w).unwrap_or(0);
+    let h_y = usize::try_from(out_h).unwrap_or(0);
+    let w_c = w_y.div_ceil(2);
+    let h_c = h_y.div_ceil(2);
+
+    let src_planes = frame.buffer.planes();
+    let dst_planes = out.buffer.planes_mut();
+    copy_cropped_plane(&src_planes[0], &mut dst_planes[0], left_y, top_y, w_y, h_y)?;
+    copy_cropped_plane(&src_planes[1], &mut dst_planes[1], left_c, top_c, w_c, h_c)?;
+    copy_cropped_plane(&src_planes[2], &mut dst_planes[2], left_c, top_c, w_c, h_c)?;
+    Ok(out)
+}
+
+fn copy_cropped_plane(
+    src: &Plane,
+    dst: &mut Plane,
+    left: usize,
+    top: usize,
+    copy_w: usize,
+    copy_h: usize,
+) -> Result<()> {
+    let src_stride = src.stride();
+    let dst_stride = dst.stride();
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    let need_cols = left
+        .checked_add(copy_w)
+        .ok_or_else(|| MediaError::InvalidData("crop column offset overflow".to_owned()))?;
+    if need_cols > src_stride || top.checked_add(copy_h).is_none() {
+        return Err(MediaError::InvalidData(
+            "H.264 frame crop rectangle exceeds coded plane bounds".to_owned(),
+        ));
+    }
+    if copy_h > 0 && (top + copy_h - 1) * src_stride + need_cols > src_data.len() {
+        return Err(MediaError::InvalidData(
+            "H.264 frame crop rectangle exceeds coded plane buffer".to_owned(),
+        ));
+    }
+
+    for r in 0..copy_h {
+        let src_off = (top + r) * src_stride + left;
+        let dst_off = r * dst_stride;
+        dst_data[dst_off..dst_off + copy_w].copy_from_slice(&src_data[src_off..src_off + copy_w]);
+    }
+    Ok(())
 }

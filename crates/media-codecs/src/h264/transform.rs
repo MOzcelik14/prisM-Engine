@@ -11,11 +11,28 @@ const LEVEL_SCALE_4X4: [[i32; 3]; 6] = [
     [18, 29, 23],
 ];
 
-/// Performs inverse quantization on a 4x4 residual coefficient block in-place.
+#[inline]
+const fn scale_coeff_with_pivot(val: i32, level_scale: i32, qp_per: usize, pivot: usize) -> i32 {
+    let prod = val * level_scale;
+    if qp_per >= pivot {
+        prod << (qp_per - pivot)
+    } else {
+        let down = pivot - qp_per;
+        (prod + (1 << (down - 1))) >> down
+    }
+}
+
+/// Performs inverse quantization on a 4x4 residual coefficient block in-place using flat scaling (`16`).
 ///
 /// If `skip_dc` is `true` (used for `I_16x16` luma AC blocks where DC was
 /// scaled separately via Hadamard), `coeffs[0]` is left untouched.
 pub fn dequant_4x4(coeffs: &mut [i32; 16], qp: u8, skip_dc: bool) {
+    dequant_4x4_scaled(coeffs, qp, skip_dc, &[16; 16]);
+}
+
+/// Performs inverse quantization on a 4x4 residual coefficient block using a raster-order
+/// `weight_scale` matrix (ITU-T H.264 §8.5.9 / §8.5.12.1).
+pub fn dequant_4x4_scaled(coeffs: &mut [i32; 16], qp: u8, skip_dc: bool, weight_scale: &[u8; 16]) {
     let qp_clamped = qp.min(51);
     let qp_per = usize::from(qp_clamped / 6);
     let qp_rem = usize::from(qp_clamped % 6);
@@ -31,8 +48,8 @@ pub fn dequant_4x4(coeffs: &mut [i32; 16], qp: u8, skip_dc: bool) {
             (1, 1) => 1,
             _ => 2,
         };
-        let scale = LEVEL_SCALE_4X4[qp_rem][class];
-        *coeff = (*coeff * scale) << qp_per;
+        let level_scale = LEVEL_SCALE_4X4[qp_rem][class] * i32::from(weight_scale[idx]);
+        *coeff = scale_coeff_with_pivot(*coeff, level_scale, qp_per, 4);
     }
 }
 
@@ -44,6 +61,33 @@ pub fn dequant_chroma_dc(dc: &mut [i32; 4], qp: u8) {
     let scale = LEVEL_SCALE_4X4[qp_rem][0];
     for coeff in dc.iter_mut() {
         *coeff = (*coeff * scale) << qp_per;
+    }
+}
+
+/// Dequantizes and normalizes a 4x4 `I_16x16` luma DC block after Hadamard transform using
+/// `weight_scale_dc` (`WeightScale4x4(0, 0)`) per ITU-T H.264 §8.5.10 Eq. (8-334)/(8-335).
+pub fn dequant_luma_dc_scaled(dc: &mut [i32; 16], qp: u8, weight_scale_dc: u8) {
+    let qp_clamped = qp.min(51);
+    let qp_per = usize::from(qp_clamped / 6);
+    let qp_rem = usize::from(qp_clamped % 6);
+    let level_scale = LEVEL_SCALE_4X4[qp_rem][0] * i32::from(weight_scale_dc);
+    for coeff in dc.iter_mut() {
+        *coeff = scale_coeff_with_pivot(*coeff, level_scale, qp_per, 6);
+    }
+}
+
+/// Dequantizes and normalizes a 2x2 chroma DC block after Hadamard transform using
+/// `weight_scale_dc` (`WeightScale4x4(0, 0)`) per ITU-T H.264 §8.5.11 Eq. (8-338).
+///
+/// The returned values already incorporate the final `>> 5` division and must not be
+/// shifted right again before `idct_4x4`.
+pub fn dequant_chroma_dc_scaled(dc: &mut [i32; 4], qp: u8, weight_scale_dc: u8) {
+    let qp_clamped = qp.min(51);
+    let qp_per = usize::from(qp_clamped / 6);
+    let qp_rem = usize::from(qp_clamped % 6);
+    let level_scale = LEVEL_SCALE_4X4[qp_rem][0] * i32::from(weight_scale_dc);
+    for coeff in dc.iter_mut() {
+        *coeff = ((*coeff * level_scale) << qp_per) >> 5;
     }
 }
 
@@ -177,6 +221,12 @@ const LEVEL_SCALE_8X8_V: [[[i32; 4]; 4]; 6] = [
 ///
 /// Uses default flat `weightScale8x8 = 16` scaling matrix.
 pub fn dequant_8x8(coeffs: &mut [i32; 64], qp: u8) {
+    dequant_8x8_scaled(coeffs, qp, &[16; 64]);
+}
+
+/// Performs inverse quantization on an 8x8 luma residual block using a raster-order
+/// `weight_scale` matrix (ITU-T H.264 §8.5.9 / §8.5.12.2).
+pub fn dequant_8x8_scaled(coeffs: &mut [i32; 64], qp: u8, weight_scale: &[u8; 64]) {
     let qp_clamped = qp.min(51);
     let qp_per = usize::from(qp_clamped / 6);
     let qp_rem = usize::from(qp_clamped % 6);
@@ -184,13 +234,8 @@ pub fn dequant_8x8(coeffs: &mut [i32; 64], qp: u8) {
     for (idx, coeff) in coeffs.iter_mut().enumerate() {
         let r = (idx / 8) % 4;
         let c = (idx % 8) % 4;
-        let level_scale = LEVEL_SCALE_8X8_V[qp_rem][r][c] * 16;
-        if qp_per >= 6 {
-            *coeff = (*coeff * level_scale) << (qp_per - 6);
-        } else {
-            let down = 6 - qp_per;
-            *coeff = (*coeff * level_scale + (1 << (down - 1))) >> down;
-        }
+        let level_scale = LEVEL_SCALE_8X8_V[qp_rem][r][c] * i32::from(weight_scale[idx]);
+        *coeff = scale_coeff_with_pivot(*coeff, level_scale, qp_per, 6);
     }
 }
 

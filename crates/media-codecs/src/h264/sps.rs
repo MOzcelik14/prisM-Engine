@@ -4,6 +4,7 @@ use media_core::{MediaError, Result};
 use media_io::BitReader;
 
 use crate::h264::nal::remove_emulation_prevention_bytes;
+use crate::h264::scaling::{RawScalingMatrices, parse_scaling_list_4x4, parse_scaling_list_8x8};
 
 /// Parsed H.264 Sequence Parameter Set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub struct SequenceParameterSet {
     pub direct_8x8_inference_flag: bool,
     /// Cropping offsets `(left, right, top, bottom)` in frame units.
     pub crop: (u32, u32, u32, u32),
+    /// Signaled High Profile scaling matrices (`seq_scaling_matrix_present_flag`).
+    pub(crate) scaling_matrices: RawScalingMatrices,
 }
 
 impl SequenceParameterSet {
@@ -63,12 +66,12 @@ impl SequenceParameterSet {
             )));
         }
 
-        let (chroma_format_idc, bit_depth_luma, bit_depth_chroma) = if is_high_profile(profile_idc)
-        {
-            parse_high_profile_fields(&mut br)?
-        } else {
-            (1, 8, 8)
-        };
+        let (chroma_format_idc, bit_depth_luma, bit_depth_chroma, scaling_matrices) =
+            if is_high_profile(profile_idc) {
+                parse_high_profile_fields(&mut br)?
+            } else {
+                (1, 8, 8, RawScalingMatrices::default())
+            };
 
         let log2_max_frame_num_minus4 = br.read_ue()?;
         if log2_max_frame_num_minus4 > 12 {
@@ -117,6 +120,7 @@ impl SequenceParameterSet {
             mb_adaptive_frame_field_flag,
             direct_8x8_inference_flag,
             crop,
+            scaling_matrices,
         })
     }
 
@@ -169,7 +173,7 @@ const fn is_high_profile(profile_idc: u8) -> bool {
     )
 }
 
-fn parse_high_profile_fields(br: &mut BitReader<'_>) -> Result<(u32, u8, u8)> {
+fn parse_high_profile_fields(br: &mut BitReader<'_>) -> Result<(u32, u8, u8, RawScalingMatrices)> {
     let chroma_format_idc = br.read_ue()?;
     if chroma_format_idc == 3 {
         let _separate_colour_plane_flag = br.read_bit()?;
@@ -185,16 +189,25 @@ fn parse_high_profile_fields(br: &mut BitReader<'_>) -> Result<(u32, u8, u8)> {
     let bit_depth_chroma = 8 + u8::try_from(bd_chroma_minus8).unwrap_or(0);
     let _qpprime_y_zero_transform_bypass_flag = br.read_bit()?;
     let seq_scaling_matrix_present_flag = br.read_bit()?;
+    let mut scaling = RawScalingMatrices {
+        present: seq_scaling_matrix_present_flag,
+        ..RawScalingMatrices::default()
+    };
     if seq_scaling_matrix_present_flag {
         let count = if chroma_format_idc == 3 { 12 } else { 8 };
         for i in 0..count {
             if br.read_bit()? {
-                let size = if i < 6 { 16 } else { 64 };
-                skip_scaling_list(br, size)?;
+                if i < 6 {
+                    scaling.lists_4x4[i] = parse_scaling_list_4x4(br)?;
+                } else if i < 8 {
+                    scaling.lists_8x8[i - 6] = parse_scaling_list_8x8(br)?;
+                } else {
+                    skip_scaling_list(br, 64)?;
+                }
             }
         }
     }
-    Ok((chroma_format_idc, bit_depth_luma, bit_depth_chroma))
+    Ok((chroma_format_idc, bit_depth_luma, bit_depth_chroma, scaling))
 }
 
 fn parse_poc_fields(br: &mut BitReader<'_>) -> Result<(u32, u32)> {
@@ -233,7 +246,7 @@ fn parse_poc_fields(br: &mut BitReader<'_>) -> Result<(u32, u32)> {
     Ok((pic_order_cnt_type, log2_max_pic_order_cnt_lsb_minus4))
 }
 
-pub(crate) fn skip_scaling_list(br: &mut BitReader<'_>, size: usize) -> Result<()> {
+fn skip_scaling_list(br: &mut BitReader<'_>, size: usize) -> Result<()> {
     let mut last_scale = 8_i32;
     let mut next_scale = 8_i32;
     for _ in 0..size {

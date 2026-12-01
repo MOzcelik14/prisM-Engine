@@ -16,8 +16,10 @@ use crate::h264::intra::{
     Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
     predict_intra_4x4, predict_intra_8x8_chroma_with_tl, predict_intra_16x16,
 };
+use crate::h264::scaling::ScalingLists;
 use crate::h264::transform::{
-    dequant_4x4, dequant_chroma_dc, hadamard_2x2, hadamard_4x4, idct_4x4,
+    dequant_4x4_scaled, dequant_chroma_dc_scaled, dequant_luma_dc_scaled, hadamard_2x2,
+    hadamard_4x4, idct_4x4,
 };
 
 /// ITU-T H.264 Fig. 6-14: 4x4 luma block index (`0..16`) -> pixel `(x, y)` inside a 16x16 MB.
@@ -74,6 +76,8 @@ pub struct MacroblockContext {
     pub chroma_qp_index_offset: i32,
     /// `second_chroma_qp_index_offset` from active High Profile PPS (Cr plane).
     pub second_chroma_qp_index_offset: i32,
+    /// Active inverse-quantization scaling matrices resolved from SPS + PPS.
+    pub(crate) scaling_lists: ScalingLists,
     pub(crate) qp: i32,
 }
 
@@ -95,12 +99,9 @@ impl MacroblockContext {
             ref_grid: [vec![[-1_i8; 16]; total], vec![[-1_i8; 16]; total]],
             chroma_qp_index_offset: 0,
             second_chroma_qp_index_offset: 0,
+            scaling_lists: ScalingLists::flat(),
             qp: init_qp,
         }
-    }
-
-    pub(crate) fn chroma_qp(&self, qp_y: u8) -> u8 {
-        self.chroma_qp_for_plane(qp_y, 0)
     }
 
     pub(crate) fn chroma_qp_for_plane(&self, qp_y: u8, plane: usize) -> u8 {
@@ -602,16 +603,7 @@ pub fn decode_cavlc_p_slice(
                 let cbp_luma = cbp & 0x0F;
                 let cbp_chroma = (cbp >> 4) & 0x03;
                 apply_inter_luma_residual(br, frame, ctx, mb_idx, mb_x, mb_y, cbp_luma, qp)?;
-                apply_inter_chroma_residual(
-                    br,
-                    frame,
-                    ctx,
-                    mb_idx,
-                    mb_x,
-                    mb_y,
-                    cbp_chroma,
-                    ctx.chroma_qp(qp),
-                )?;
+                apply_inter_chroma_residual(br, frame, ctx, mb_idx, mb_x, mb_y, cbp_chroma, qp)?;
             } else {
                 ctx.mb_qps[mb_idx] = ctx.qp as u8;
             }
@@ -1137,7 +1129,7 @@ fn apply_inter_luma_residual(
         let nc = ctx.luma_nc(mb_x, mb_y, blk_idx);
         let tc = decode_cavlc_block(br, &mut coeffs, 16, nc)?;
         ctx.nz_luma[mb_idx][blk_idx] = tc;
-        dequant_4x4(&mut coeffs, qp, false);
+        dequant_4x4_scaled(&mut coeffs, qp, false, &ctx.scaling_lists.scaling_4x4[3]);
         let mut res = [0_i32; 16];
         idct_4x4(&coeffs, &mut res);
 
@@ -1168,19 +1160,21 @@ fn apply_inter_chroma_residual(
     if cbp_chroma == 0 {
         return Ok(());
     }
+    let qp_cb = ctx.chroma_qp_for_plane(qp, 0);
+    let qp_cr = ctx.chroma_qp_for_plane(qp, 1);
     let mut dc_cb = [0_i32; 4];
     let mut dc_cr = [0_i32; 4];
     let mut tmp = [0_i32; 16];
     let _ = decode_cavlc_block(br, &mut tmp, 4, -1)?;
     dc_cb.copy_from_slice(&tmp[..4]);
     dc_cb = hadamard_2x2(&dc_cb);
-    dequant_chroma_dc(&mut dc_cb, qp);
+    dequant_chroma_dc_scaled(&mut dc_cb, qp_cb, ctx.scaling_lists.scaling_4x4[4][0]);
 
     tmp = [0_i32; 16];
     let _ = decode_cavlc_block(br, &mut tmp, 4, -1)?;
     dc_cr.copy_from_slice(&tmp[..4]);
     dc_cr = hadamard_2x2(&dc_cr);
-    dequant_chroma_dc(&mut dc_cr, qp);
+    dequant_chroma_dc_scaled(&mut dc_cr, qp_cr, ctx.scaling_lists.scaling_4x4[5][0]);
 
     let mut ac_cb = [[0_i32; 16]; 4];
     let mut ac_cr = [[0_i32; 16]; 4];
@@ -1188,12 +1182,12 @@ fn apply_inter_chroma_residual(
         for (i, blk) in ac_cb.iter_mut().enumerate() {
             let nc = ctx.chroma_nc(mb_x, mb_y, i, false);
             ctx.nz_cb[mb_idx][i] = decode_cavlc_block(br, blk, 15, nc)?;
-            dequant_4x4(blk, qp, true);
+            dequant_4x4_scaled(blk, qp_cb, true, &ctx.scaling_lists.scaling_4x4[4]);
         }
         for (i, blk) in ac_cr.iter_mut().enumerate() {
             let nc = ctx.chroma_nc(mb_x, mb_y, i, true);
             ctx.nz_cr[mb_idx][i] = decode_cavlc_block(br, blk, 15, nc)?;
-            dequant_4x4(blk, qp, true);
+            dequant_4x4_scaled(blk, qp_cr, true, &ctx.scaling_lists.scaling_4x4[5]);
         }
     }
 
@@ -1203,7 +1197,7 @@ fn apply_inter_chroma_residual(
         let data = plane.data_mut();
         for (blk_idx, &(cx, cy)) in CHROMA_4X4_POS.iter().enumerate() {
             let mut block = ac[blk_idx];
-            block[0] = dc[blk_idx] >> 1;
+            block[0] = dc[blk_idx];
             let mut res = [0_i32; 16];
             idct_4x4(&block, &mut res);
             for r in 0..4 {
@@ -1289,10 +1283,7 @@ fn decode_i16x16(
     let nc0 = ctx.luma_nc(mb_x, mb_y, 0);
     let _ = decode_cavlc_block(br, &mut dc_coeffs, 16, nc0)?;
     let mut dc_transformed = hadamard_4x4(&dc_coeffs);
-    for val in &mut dc_transformed {
-        *val >>= 2;
-    }
-    dequant_4x4(&mut dc_transformed, qp, false);
+    dequant_luma_dc_scaled(&mut dc_transformed, qp, ctx.scaling_lists.scaling_4x4[0][0]);
 
     // 2. Luma 16x16 prediction
     let mut pred_y = [0_u8; 256];
@@ -1315,7 +1306,7 @@ fn decode_i16x16(
             let nc = ctx.luma_nc(mb_x, mb_y, blk_idx);
             let tc = decode_cavlc_block(br, &mut ac, 15, nc)?;
             ctx.nz_luma[mb_idx][blk_idx] = tc;
-            dequant_4x4(&mut ac, qp, true);
+            dequant_4x4_scaled(&mut ac, qp, true, &ctx.scaling_lists.scaling_4x4[0]);
         }
         ac[0] = dc_transformed[blk_idx];
         let mut res = [0_i32; 16];
@@ -1408,7 +1399,7 @@ fn decode_i4x4(
             let nc = ctx.luma_nc(mb_x, mb_y, blk_idx);
             let tc = decode_cavlc_block(br, &mut coeffs, 16, nc)?;
             ctx.nz_luma[mb_idx][blk_idx] = tc;
-            dequant_4x4(&mut coeffs, qp, false);
+            dequant_4x4_scaled(&mut coeffs, qp, false, &ctx.scaling_lists.scaling_4x4[0]);
             idct_4x4(&coeffs, &mut res);
         }
 
@@ -1448,7 +1439,8 @@ fn decode_chroma_8x8(
     chroma_mode: IntraChromaMode,
     qp: u8,
 ) -> Result<()> {
-    let qp = ctx.chroma_qp(qp);
+    let qp_cb = ctx.chroma_qp_for_plane(qp, 0);
+    let qp_cr = ctx.chroma_qp_for_plane(qp, 1);
     let mut dc_cb = [0_i32; 4];
     let mut dc_cr = [0_i32; 4];
     if cbp_chroma >= 1 {
@@ -1456,13 +1448,13 @@ fn decode_chroma_8x8(
         let _ = decode_cavlc_block(br, &mut tmp_cb, 4, -1)?;
         dc_cb.copy_from_slice(&tmp_cb[..4]);
         dc_cb = hadamard_2x2(&dc_cb);
-        dequant_chroma_dc(&mut dc_cb, qp);
+        dequant_chroma_dc_scaled(&mut dc_cb, qp_cb, ctx.scaling_lists.scaling_4x4[1][0]);
 
         let mut tmp_cr = [0_i32; 16];
         let _ = decode_cavlc_block(br, &mut tmp_cr, 4, -1)?;
         dc_cr.copy_from_slice(&tmp_cr[..4]);
         dc_cr = hadamard_2x2(&dc_cr);
-        dequant_chroma_dc(&mut dc_cr, qp);
+        dequant_chroma_dc_scaled(&mut dc_cr, qp_cr, ctx.scaling_lists.scaling_4x4[2][0]);
     }
 
     let mut ac_cb = [[0_i32; 16]; 4];
@@ -1472,13 +1464,13 @@ fn decode_chroma_8x8(
             let nc = ctx.chroma_nc(mb_x, mb_y, i, false);
             let tc = decode_cavlc_block(br, blk, 15, nc)?;
             ctx.nz_cb[mb_idx][i] = tc;
-            dequant_4x4(blk, qp, true);
+            dequant_4x4_scaled(blk, qp_cb, true, &ctx.scaling_lists.scaling_4x4[1]);
         }
         for (i, blk) in ac_cr.iter_mut().enumerate() {
             let nc = ctx.chroma_nc(mb_x, mb_y, i, true);
             let tc = decode_cavlc_block(br, blk, 15, nc)?;
             ctx.nz_cr[mb_idx][i] = tc;
-            dequant_4x4(blk, qp, true);
+            dequant_4x4_scaled(blk, qp_cr, true, &ctx.scaling_lists.scaling_4x4[2]);
         }
     }
 
@@ -1496,7 +1488,7 @@ fn decode_chroma_8x8(
         let mut recon = pred;
         for blk_idx in 0..4 {
             let mut block = ac[blk_idx];
-            block[0] = dc[blk_idx] >> 1;
+            block[0] = dc[blk_idx];
             let mut res = [0_i32; 16];
             idct_4x4(&block, &mut res);
 
