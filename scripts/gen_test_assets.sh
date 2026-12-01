@@ -60,5 +60,14 @@ ffmpeg -y -v error \
 ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_main_cabac_gop.mp4" \
   -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_main_cabac_gop.yuv"
 
+# 7. 64x64 Main Profile CABAC B-frames GOP (I + P + B frames) MP4 + reference YUV420p
+ffmpeg -y -v error \
+  -f lavfi -i "testsrc2=s=64x64:d=0.32:r=25" \
+  -c:v libx264 -profile:v main -level 3.0 -pix_fmt yuv420p -g 8 -bf 2 -weightp 0 -crf 20 \
+  "$OUT_DIR/synth_64x64_main_cabac_bframes.mp4"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_main_cabac_bframes.mp4" \
+  -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_main_cabac_bframes.yuv"
+
 echo "Generated test assets in $OUT_DIR:"
 ls -lh "$OUT_DIR"

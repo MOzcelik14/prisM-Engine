@@ -236,6 +236,15 @@ fn real_x264_h264_aac_mp4_demux_and_decode() {
 }
 
 fn verify_cabac_mp4_video(mp4_name: &str, yuv_name: &str, check_uv: bool) {
+    verify_cabac_mp4_video_frames(mp4_name, yuv_name, check_uv, 5);
+}
+
+fn verify_cabac_mp4_video_frames(
+    mp4_name: &str,
+    yuv_name: &str,
+    check_uv: bool,
+    expected_frames: usize,
+) {
     let mp4_path = asset_path(mp4_name);
     if !mp4_path.exists() {
         return;
@@ -256,13 +265,13 @@ fn verify_cabac_mp4_video(mp4_name: &str, yuv_name: &str, check_uv: bool) {
             ),
         }
     }
-    assert_eq!(frames.len(), 5);
+    assert_eq!(frames.len(), expected_frames);
 
     let yuv_path = asset_path(yuv_name);
     if yuv_path.exists() {
         let ref_yuv = std::fs::read(&yuv_path).unwrap();
         let frame_bytes = 64 * 64 * 3 / 2;
-        assert_eq!(ref_yuv.len(), 5 * frame_bytes);
+        assert_eq!(ref_yuv.len(), expected_frames * frame_bytes);
         for (idx, vf) in frames.iter().enumerate() {
             let off = idx * frame_bytes;
             let yp = &vf.buffer.planes()[0];
@@ -316,6 +325,16 @@ fn real_x264_main_cabac_gop_mp4_demux_and_decode() {
         "synth_64x64_main_cabac_gop.mp4",
         "synth_64x64_main_cabac_gop.yuv",
         false,
+    );
+}
+
+#[test]
+fn real_x264_main_cabac_bframes_mp4_demux_and_decode() {
+    verify_cabac_mp4_video_frames(
+        "synth_64x64_main_cabac_bframes.mp4",
+        "synth_64x64_main_cabac_bframes.yuv",
+        true,
+        8,
     );
 }
 

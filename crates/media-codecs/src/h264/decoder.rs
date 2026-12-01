@@ -8,7 +8,9 @@ use media_video::{PixelFormat, VideoFrame};
 
 use crate::decoder::{DecodedFrame, Decoder};
 use crate::h264::cabac::CabacDecoder;
-use crate::h264::cabac_mb::{decode_cabac_i_slice, decode_cabac_p_slice};
+use crate::h264::cabac_mb::{
+    BSliceInfo, decode_cabac_b_slice, decode_cabac_i_slice, decode_cabac_p_slice,
+};
 use crate::h264::deblock::deblock_frame;
 use crate::h264::dpb::DecodedPictureBuffer;
 use crate::h264::macroblock::{MacroblockContext, decode_cavlc_i_macroblock, decode_cavlc_p_slice};
@@ -68,6 +70,9 @@ pub struct H264Decoder {
     nal_length_size: Option<u8>,
     dpb: DecodedPictureBuffer,
     pending_frames: VecDeque<VideoFrame>,
+    reorder_buf: Vec<(i32, VideoFrame)>,
+    prev_poc_msb: i32,
+    prev_poc_lsb: u32,
     flushed: bool,
 }
 
@@ -85,6 +90,9 @@ impl H264Decoder {
             nal_length_size: None,
             dpb: DecodedPictureBuffer::new(4),
             pending_frames: VecDeque::new(),
+            reorder_buf: Vec::new(),
+            prev_poc_msb: 0,
+            prev_poc_lsb: 0,
             flushed: false,
         };
 
@@ -123,12 +131,82 @@ impl H264Decoder {
         Ok(())
     }
 
+    fn drain_reorder_buf(&mut self) {
+        if self.reorder_buf.is_empty() {
+            return;
+        }
+        self.reorder_buf.sort_by_key(|(poc, _)| *poc);
+        for (_, frame) in self.reorder_buf.drain(..) {
+            self.pending_frames.push_back(frame);
+        }
+    }
+
+    fn compute_poc(
+        &mut self,
+        poc_type: u32,
+        log2_max_poc_lsb_minus4: u32,
+        slice: &SliceHeader,
+        is_ref: bool,
+    ) -> i32 {
+        if poc_type != 0 {
+            return i32::try_from(slice.frame_num)
+                .unwrap_or(i32::MAX / 2)
+                .saturating_mul(2);
+        }
+        let max_poc_lsb = 1_i64 << ((log2_max_poc_lsb_minus4 + 4).min(30));
+        let raw_lsb = slice.pic_order_cnt_lsb.unwrap_or(0);
+        let cur_low = i64::from(raw_lsb);
+        let prev_low = i64::from(self.prev_poc_lsb);
+        let prev_high = i64::from(self.prev_poc_msb);
+        let cur_high = if cur_low < prev_low && (prev_low - cur_low) >= (max_poc_lsb / 2) {
+            prev_high + max_poc_lsb
+        } else if cur_low > prev_low && (cur_low - prev_low) > (max_poc_lsb / 2) {
+            prev_high - max_poc_lsb
+        } else {
+            prev_high
+        };
+        let cur_poc = i32::try_from(cur_high + cur_low).unwrap_or(0);
+        if is_ref {
+            self.prev_poc_msb = i32::try_from(cur_high).unwrap_or(0);
+            self.prev_poc_lsb = raw_lsb;
+        }
+        cur_poc
+    }
+
+    fn enqueue_decoded_frame(
+        &mut self,
+        cur_poc: i32,
+        poc_type: u32,
+        max_ref_frames: u32,
+        frame: VideoFrame,
+    ) {
+        if poc_type == 0 {
+            self.reorder_buf.push((cur_poc, frame));
+            self.reorder_buf.sort_by_key(|(poc, _)| *poc);
+            let reorder_cap = (max_ref_frames as usize).clamp(4, 16);
+            while self.reorder_buf.len() > reorder_cap {
+                let (_, oldest) = self.reorder_buf.remove(0);
+                self.pending_frames.push_back(oldest);
+            }
+        } else {
+            self.drain_reorder_buf();
+            self.pending_frames.push_back(frame);
+        }
+    }
+
     fn decode_slice(
         &mut self,
         nal_payload: &[u8],
         hdr: NalUnitHeader,
         packet: &Packet,
-    ) -> Result<VideoFrame> {
+    ) -> Result<()> {
+        if hdr.unit_type == NalUnitType::SliceIdr {
+            self.drain_reorder_buf();
+            self.dpb.clear();
+            self.prev_poc_msb = 0;
+            self.prev_poc_lsb = 0;
+        }
+
         let rbsp = remove_emulation_prevention_bytes(nal_payload);
         let mut br = BitReader::new(&rbsp);
 
@@ -140,15 +218,11 @@ impl H264Decoder {
         })?;
 
         let slice = SliceHeader::parse_full(&mut br, hdr.unit_type, hdr.nal_ref_idc, sps, pps)?;
-        if !matches!(slice.slice_type, SliceType::I | SliceType::P) {
+        if !matches!(slice.slice_type, SliceType::I | SliceType::P | SliceType::B) {
             return Err(MediaError::UnsupportedFormat(format!(
                 "H.264 slice type {:?} decoding is not yet implemented",
                 slice.slice_type
             )));
-        }
-
-        if hdr.unit_type == NalUnitType::SliceIdr {
-            self.dpb.clear();
         }
 
         let width = sps.display_width();
@@ -177,50 +251,96 @@ impl H264Decoder {
         )?;
 
         let slice_qp = 26 + pps.pic_init_qp_minus26 + slice.slice_qp_delta;
+        let poc_type = sps.pic_order_cnt_type;
+        let log2_poc_lsb = sps.log2_max_pic_order_cnt_lsb_minus4;
+        let log2_frame_num = sps.log2_max_frame_num_minus4;
+        let max_ref_frames = sps.max_num_ref_frames;
+        let direct_8x8_inference_flag = sps.direct_8x8_inference_flag;
+        let cabac = pps.cabac;
+        let weighted_bipred_idc = pps.weighted_bipred_idc;
+        let chroma_qp_index_offset = pps.chroma_qp_index_offset;
+
+        let cur_poc = self.compute_poc(poc_type, log2_poc_lsb, &slice, hdr.nal_ref_idc != 0);
+        let cfg = SliceDecodeCfg {
+            cur_poc,
+            max_frame_num: 1_u32 << ((log2_frame_num + 4).min(30)),
+            total_mbs,
+            direct_8x8_inference_flag,
+            cabac,
+            weighted_bipred_idc,
+        };
+
         let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
-        mb_ctx.chroma_qp_index_offset = pps.chroma_qp_index_offset;
-        self.decode_slice_body(&mut br, &slice, pps, &mut frame, &mut mb_ctx, total_mbs)?;
+        mb_ctx.chroma_qp_index_offset = chroma_qp_index_offset;
+        self.decode_slice_body(&mut br, &slice, &cfg, &mut frame, &mut mb_ctx)?;
         deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
 
         if hdr.nal_ref_idc != 0 {
-            let poc =
-                i32::try_from(slice.pic_order_cnt_lsb.unwrap_or(slice.frame_num)).unwrap_or(0);
-            self.dpb.push_reference(frame.clone(), slice.frame_num, poc);
+            self.dpb.push_reference_with_col(
+                frame.clone(),
+                slice.frame_num,
+                cur_poc,
+                mb_ctx.compute_col_zero(),
+            );
         }
 
-        Ok(frame)
+        self.enqueue_decoded_frame(cur_poc, poc_type, max_ref_frames, frame);
+        Ok(())
     }
 
     fn decode_slice_body(
         &self,
         br: &mut BitReader<'_>,
         slice: &SliceHeader,
-        pps: &PictureParameterSet,
+        cfg: &SliceDecodeCfg,
         frame: &mut VideoFrame,
         mb_ctx: &mut MacroblockContext,
-        total_mbs: usize,
     ) -> Result<()> {
-        if slice.slice_type == SliceType::P && self.dpb.is_empty() {
-            return Err(MediaError::InvalidData(
-                "P-slice requires a reference frame in DPB".to_owned(),
-            ));
+        if matches!(slice.slice_type, SliceType::P | SliceType::B) && self.dpb.is_empty() {
+            return Err(MediaError::InvalidData(format!(
+                "{:?}-slice requires a reference frame in DPB",
+                slice.slice_type
+            )));
         }
 
-        if pps.cabac {
+        let total_mbs = cfg.total_mbs;
+        if cfg.cabac {
             br.align_to_byte();
             let remaining = br.read_aligned_bytes(br.bytes_remaining())?;
             let mut cabac = CabacDecoder::new(remaining)?;
             match slice.slice_type {
                 SliceType::I => decode_cabac_i_slice(&mut cabac, frame, mb_ctx, total_mbs),
-                SliceType::P => decode_cabac_p_slice(
-                    &mut cabac,
-                    frame,
-                    &self.dpb,
-                    slice.num_ref_idx_l0_active_minus1,
-                    slice.cabac_init_idc,
-                    mb_ctx,
-                    total_mbs,
-                ),
+                SliceType::P => {
+                    let (ref_l0, _) =
+                        self.dpb
+                            .build_ref_lists(slice, cfg.cur_poc, cfg.max_frame_num);
+                    decode_cabac_p_slice(
+                        &mut cabac,
+                        frame,
+                        &ref_l0,
+                        slice.num_ref_idx_l0_active_minus1,
+                        slice.cabac_init_idc,
+                        mb_ctx,
+                        total_mbs,
+                    )
+                }
+                SliceType::B => {
+                    let (ref_l0, ref_l1) =
+                        self.dpb
+                            .build_ref_lists(slice, cfg.cur_poc, cfg.max_frame_num);
+                    let info = BSliceInfo {
+                        ref_l0: &ref_l0,
+                        ref_l1: &ref_l1,
+                        num_ref_idx_l0_active_minus1: slice.num_ref_idx_l0_active_minus1,
+                        num_ref_idx_l1_active_minus1: slice.num_ref_idx_l1_active_minus1,
+                        cabac_init_idc: slice.cabac_init_idc,
+                        cur_poc: cfg.cur_poc,
+                        weighted_bipred_idc: cfg.weighted_bipred_idc,
+                        direct_spatial_mv_pred_flag: slice.direct_spatial_mv_pred_flag,
+                        direct_8x8_inference_flag: cfg.direct_8x8_inference_flag,
+                    };
+                    decode_cabac_b_slice(&mut cabac, frame, &info, mb_ctx, total_mbs)
+                }
                 _ => unreachable!(),
             }
         } else {
@@ -239,10 +359,22 @@ impl H264Decoder {
                     mb_ctx,
                     total_mbs,
                 ),
+                SliceType::B => Err(MediaError::UnsupportedFormat(
+                    "H.264 CAVLC B-slice decoding is not implemented".to_owned(),
+                )),
                 _ => unreachable!(),
             }
         }
     }
+}
+
+struct SliceDecodeCfg {
+    cur_poc: i32,
+    max_frame_num: u32,
+    total_mbs: usize,
+    direct_8x8_inference_flag: bool,
+    cabac: bool,
+    weighted_bipred_idc: u8,
 }
 
 impl Decoder for H264Decoder {
@@ -266,8 +398,7 @@ impl Decoder for H264Decoder {
             match hdr.unit_type {
                 NalUnitType::Sps | NalUnitType::Pps => self.ingest_nal(nal)?,
                 NalUnitType::SliceIdr | NalUnitType::SliceNonIdr => {
-                    let frame = self.decode_slice(&nal[1..], hdr, packet)?;
-                    self.pending_frames.push_back(frame);
+                    self.decode_slice(&nal[1..], hdr, packet)?;
                 }
                 _ => {}
             }
@@ -287,13 +418,17 @@ impl Decoder for H264Decoder {
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.drain_reorder_buf();
         self.flushed = true;
         Ok(())
     }
 
     fn reset(&mut self) {
         self.pending_frames.clear();
+        self.reorder_buf.clear();
         self.dpb.clear();
+        self.prev_poc_msb = 0;
+        self.prev_poc_lsb = 0;
         self.flushed = false;
     }
 }

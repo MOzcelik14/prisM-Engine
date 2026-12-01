@@ -66,10 +66,10 @@ pub struct MacroblockContext {
     pub mb_is_intra: Vec<bool>,
     /// Per-macroblock motion vectors `(mv_x, mv_y)` in quarter-pel units.
     pub mvs: Vec<(i32, i32)>,
-    /// Per-4x4-block motion vectors in quarter-pel units (indexed by `LUMA_4X4_IDX[by][bx]`).
-    mv_grid: Vec<[(i32, i32); 16]>,
-    /// Per-4x4-block L0 reference index (`-1` = intra / unavailable).
-    ref_grid: Vec<[i8; 16]>,
+    /// Per-4x4-block motion vectors in quarter-pel units for L0/L1 (`[list][mb_idx][blk]`).
+    mv_grid: [Vec<[(i32, i32); 16]>; 2],
+    /// Per-4x4-block L0/L1 reference index (`-1` = intra / unavailable).
+    ref_grid: [Vec<[i8; 16]>; 2],
     /// `chroma_qp_index_offset` from active PPS.
     pub chroma_qp_index_offset: i32,
     pub(crate) qp: i32,
@@ -89,8 +89,8 @@ impl MacroblockContext {
             mb_qps: vec![init_qp as u8; total],
             mb_is_intra: vec![true; total],
             mvs: vec![(0, 0); total],
-            mv_grid: vec![[(0, 0); 16]; total],
-            ref_grid: vec![[-1_i8; 16]; total],
+            mv_grid: [vec![[(0, 0); 16]; total], vec![[(0, 0); 16]; total]],
+            ref_grid: [vec![[-1_i8; 16]; total], vec![[-1_i8; 16]; total]],
             chroma_qp_index_offset: 0,
             qp: init_qp,
         }
@@ -120,22 +120,64 @@ impl MacroblockContext {
         mv: (i32, i32),
         ref_idx: i8,
     ) {
+        self.set_rect_mv_list(0, mb_x, mb_y, bx, by, bw4, bh4, mv, ref_idx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_rect_mv_list(
+        &mut self,
+        list: usize,
+        mb_x: usize,
+        mb_y: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: (i32, i32),
+        ref_idx: i8,
+    ) {
         let mb_idx = mb_y * self.mb_w + mb_x;
         for dy in 0..bh4 {
             for dx in 0..bw4 {
                 let blk = LUMA_4X4_IDX[by + dy][bx + dx];
-                self.mv_grid[mb_idx][blk] = mv;
-                self.ref_grid[mb_idx][blk] = ref_idx;
+                self.mv_grid[list][mb_idx][blk] = mv;
+                self.ref_grid[list][mb_idx][blk] = ref_idx;
             }
         }
-        self.mvs[mb_idx] = mv;
+        if list == 0 {
+            self.mvs[mb_idx] = mv;
+        }
     }
 
-    pub(crate) fn ref_at_4x4(&self, x4: isize, y4: isize) -> Option<i8> {
-        self.get_4x4_mv_ref(x4, y4).map(|(_, r)| r)
+    pub(crate) fn compute_col_zero(&self) -> Vec<[bool; 16]> {
+        let total = self.mb_is_intra.len();
+        let mut out = vec![[false; 16]; total];
+        for (mb_idx, flags) in out.iter_mut().enumerate().take(total) {
+            if self.mb_is_intra[mb_idx] {
+                continue;
+            }
+            for (blk, slot) in flags.iter_mut().enumerate() {
+                let (mv, r) = if self.ref_grid[0][mb_idx][blk] >= 0 {
+                    (self.mv_grid[0][mb_idx][blk], self.ref_grid[0][mb_idx][blk])
+                } else {
+                    (self.mv_grid[1][mb_idx][blk], self.ref_grid[1][mb_idx][blk])
+                };
+                *slot = r == 0 && mv.0.abs() <= 1 && mv.1.abs() <= 1;
+            }
+        }
+        out
     }
 
-    fn get_4x4_mv_ref(&self, x4: isize, y4: isize) -> Option<((i32, i32), i8)> {
+    pub(crate) fn ref_at_4x4_list(&self, list: usize, x4: isize, y4: isize) -> Option<i8> {
+        self.get_4x4_mv_ref_list(list, x4, y4).map(|(_, r)| r)
+    }
+
+    pub(crate) fn get_4x4_mv_ref_list(
+        &self,
+        list: usize,
+        x4: isize,
+        y4: isize,
+    ) -> Option<((i32, i32), i8)> {
         if x4 < 0 || y4 < 0 || x4 >= (self.mb_w * 4) as isize {
             return None;
         }
@@ -143,11 +185,15 @@ impl MacroblockContext {
         let uy = y4 as usize;
         let mb_idx = (uy / 4) * self.mb_w + (ux / 4);
         let blk = LUMA_4X4_IDX[uy % 4][ux % 4];
-        Some((self.mv_grid[mb_idx][blk], self.ref_grid[mb_idx][blk]))
+        Some((
+            self.mv_grid[list][mb_idx][blk],
+            self.ref_grid[list][mb_idx][blk],
+        ))
     }
 
-    fn neighbor_c_or_d(
+    pub(crate) fn neighbor_c_or_d_list(
         &self,
+        list: usize,
         mb_x: usize,
         mb_y: usize,
         bx: usize,
@@ -174,9 +220,9 @@ impl MacroblockContext {
             }
         };
         if c_avail {
-            self.get_4x4_mv_ref(cx, cy)
+            self.get_4x4_mv_ref_list(list, cx, cy)
         } else {
-            self.get_4x4_mv_ref(x4 - 1, y4 - 1)
+            self.get_4x4_mv_ref_list(list, x4 - 1, y4 - 1)
         }
     }
 
@@ -189,11 +235,25 @@ impl MacroblockContext {
         bw4: usize,
         cur_ref: i8,
     ) -> (i32, i32) {
+        self.predict_mv_4x4_list(0, mb_x, mb_y, bx, by, bw4, cur_ref)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn predict_mv_4x4_list(
+        &self,
+        list: usize,
+        mb_x: usize,
+        mb_y: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        cur_ref: i8,
+    ) -> (i32, i32) {
         let x4 = (mb_x * 4 + bx) as isize;
         let y4 = (mb_y * 4 + by) as isize;
-        let a = self.get_4x4_mv_ref(x4 - 1, y4);
-        let b = self.get_4x4_mv_ref(x4, y4 - 1);
-        let c = self.neighbor_c_or_d(mb_x, mb_y, bx, by, bw4);
+        let a = self.get_4x4_mv_ref_list(list, x4 - 1, y4);
+        let b = self.get_4x4_mv_ref_list(list, x4, y4 - 1);
+        let c = self.neighbor_c_or_d_list(list, mb_x, mb_y, bx, by, bw4);
 
         if b.is_none() && c.is_none() {
             return a.map_or((0, 0), |(mv, _)| mv);
@@ -220,14 +280,14 @@ impl MacroblockContext {
     pub(crate) fn predict_mv_pskip(&self, mb_x: usize, mb_y: usize) -> (i32, i32) {
         let x4 = (mb_x * 4) as isize;
         let y4 = (mb_y * 4) as isize;
-        let a = self.get_4x4_mv_ref(x4 - 1, y4);
-        let b = self.get_4x4_mv_ref(x4, y4 - 1);
+        let a = self.get_4x4_mv_ref_list(0, x4 - 1, y4);
+        let b = self.get_4x4_mv_ref_list(0, x4, y4 - 1);
         match (a, b) {
             (Some((mv_a, ref_a)), Some((mv_b, ref_b))) => {
                 if (ref_a == 0 && mv_a == (0, 0)) || (ref_b == 0 && mv_b == (0, 0)) {
                     (0, 0)
                 } else {
-                    self.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, 0)
+                    self.predict_mv_4x4_list(0, mb_x, mb_y, 0, 0, 4, 0)
                 }
             }
             _ => (0, 0),
@@ -241,22 +301,33 @@ impl MacroblockContext {
         part: usize,
         cur_ref: i8,
     ) -> (i32, i32) {
+        self.predict_mv_16x8_list(0, mb_x, mb_y, part, cur_ref)
+    }
+
+    pub(crate) fn predict_mv_16x8_list(
+        &self,
+        list: usize,
+        mb_x: usize,
+        mb_y: usize,
+        part: usize,
+        cur_ref: i8,
+    ) -> (i32, i32) {
         let x4 = (mb_x * 4) as isize;
         let y4 = (mb_y * 4 + part * 2) as isize;
         if part == 0 {
-            if let Some((mv_b, ref_b)) = self.get_4x4_mv_ref(x4, y4 - 1)
+            if let Some((mv_b, ref_b)) = self.get_4x4_mv_ref_list(list, x4, y4 - 1)
                 && ref_b == cur_ref
             {
                 return mv_b;
             }
-            self.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, cur_ref)
+            self.predict_mv_4x4_list(list, mb_x, mb_y, 0, 0, 4, cur_ref)
         } else {
-            if let Some((mv_a, ref_a)) = self.get_4x4_mv_ref(x4 - 1, y4)
+            if let Some((mv_a, ref_a)) = self.get_4x4_mv_ref_list(list, x4 - 1, y4)
                 && ref_a == cur_ref
             {
                 return mv_a;
             }
-            self.predict_mv_4x4(mb_x, mb_y, 0, 2, 4, cur_ref)
+            self.predict_mv_4x4_list(list, mb_x, mb_y, 0, 2, 4, cur_ref)
         }
     }
 
@@ -267,22 +338,33 @@ impl MacroblockContext {
         part: usize,
         cur_ref: i8,
     ) -> (i32, i32) {
+        self.predict_mv_8x16_list(0, mb_x, mb_y, part, cur_ref)
+    }
+
+    pub(crate) fn predict_mv_8x16_list(
+        &self,
+        list: usize,
+        mb_x: usize,
+        mb_y: usize,
+        part: usize,
+        cur_ref: i8,
+    ) -> (i32, i32) {
         let x4 = (mb_x * 4 + part * 2) as isize;
         let y4 = (mb_y * 4) as isize;
         if part == 0 {
-            if let Some((mv_a, ref_a)) = self.get_4x4_mv_ref(x4 - 1, y4)
+            if let Some((mv_a, ref_a)) = self.get_4x4_mv_ref_list(list, x4 - 1, y4)
                 && ref_a == cur_ref
             {
                 return mv_a;
             }
-            self.predict_mv_4x4(mb_x, mb_y, 0, 0, 2, cur_ref)
+            self.predict_mv_4x4_list(list, mb_x, mb_y, 0, 0, 2, cur_ref)
         } else {
-            if let Some((mv_c, ref_c)) = self.neighbor_c_or_d(mb_x, mb_y, 2, 0, 2)
+            if let Some((mv_c, ref_c)) = self.neighbor_c_or_d_list(list, mb_x, mb_y, 2, 0, 2)
                 && ref_c == cur_ref
             {
                 return mv_c;
             }
-            self.predict_mv_4x4(mb_x, mb_y, 2, 0, 2, cur_ref)
+            self.predict_mv_4x4_list(list, mb_x, mb_y, 2, 0, 2, cur_ref)
         }
     }
 
@@ -661,6 +743,115 @@ pub(crate) fn copy_mc_rect(
         for r in 0..ch {
             let row = (cy + r) * c_stride + cx;
             c_data[row..row + cw].copy_from_slice(&c_pred[r * cw..(r + 1) * cw]);
+        }
+    }
+}
+
+/// Computes ITU-T H.264 §8.4.2.3.2 implicit weighted bi-prediction weights `(w0, w1)`
+/// scaled to sum 64 (`((w0 * p0 + w1 * p1 + 32) >> 6)`).
+pub(crate) fn implicit_bipred_weights(cur_poc: i32, poc0: i32, poc1: i32) -> (i32, i32) {
+    let tb = (cur_poc - poc0).clamp(-128, 127);
+    let td = (poc1 - poc0).clamp(-128, 127);
+    if td == 0 {
+        return (32, 32);
+    }
+    let tx = (16_384 + (td.abs() >> 1)) / td;
+    let dist_scale = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+    let w1 = dist_scale >> 2;
+    if (-64..=128).contains(&w1) {
+        (64 - w1, w1)
+    } else {
+        (32, 32)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_mc_rect_bi(
+    ref0: &VideoFrame,
+    ref1: &VideoFrame,
+    dst: &mut VideoFrame,
+    dst_x: usize,
+    dst_y: usize,
+    bw: usize,
+    bh: usize,
+    mv0: (i32, i32),
+    mv1: (i32, i32),
+    weights: (i32, i32),
+) {
+    let (w0, w1) = weights;
+    let mut y0 = vec![0_u8; bw * bh];
+    let mut y1 = vec![0_u8; bw * bh];
+    crate::h264::inter::mc_luma_block(
+        ref0,
+        dst_x as isize,
+        dst_y as isize,
+        bw,
+        bh,
+        mv0.0,
+        mv0.1,
+        &mut y0,
+    );
+    crate::h264::inter::mc_luma_block(
+        ref1,
+        dst_x as isize,
+        dst_y as isize,
+        bw,
+        bh,
+        mv1.0,
+        mv1.1,
+        &mut y1,
+    );
+    let y_plane = &mut dst.buffer.planes_mut()[0];
+    let y_stride = y_plane.stride();
+    let y_data = y_plane.data_mut();
+    for r in 0..bh {
+        let row = (dst_y + r) * y_stride + dst_x;
+        for c in 0..bw {
+            let k = r * bw + c;
+            let val = (w0 * i32::from(y0[k]) + w1 * i32::from(y1[k]) + 32) >> 6;
+            y_data[row + c] = val.clamp(0, 255) as u8;
+        }
+    }
+
+    let cw = bw / 2;
+    let ch = bh / 2;
+    let cx = dst_x / 2;
+    let cy = dst_y / 2;
+    for plane_idx in [1_usize, 2] {
+        let mut c0 = vec![0_u8; cw * ch];
+        let mut c1 = vec![0_u8; cw * ch];
+        crate::h264::inter::mc_chroma_block(
+            ref0,
+            plane_idx,
+            cx as isize,
+            cy as isize,
+            cw,
+            ch,
+            mv0.0,
+            mv0.1,
+            &mut c0,
+        );
+        crate::h264::inter::mc_chroma_block(
+            ref1,
+            plane_idx,
+            cx as isize,
+            cy as isize,
+            cw,
+            ch,
+            mv1.0,
+            mv1.1,
+            &mut c1,
+        );
+        let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
+        let c_stride = c_plane.stride();
+        let c_data = c_plane.data_mut();
+        for r in 0..ch {
+            let row = (cy + r) * c_stride + cx;
+            for col in 0..cw {
+                let k = r * cw + col;
+                let val = (w0 * i32::from(c0[k]) + w1 * i32::from(c1[k]) + 32) >> 6;
+                c_data[row + col] = val.clamp(0, 255) as u8;
+            }
         }
     }
 }

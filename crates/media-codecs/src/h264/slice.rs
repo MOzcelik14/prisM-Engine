@@ -55,6 +55,14 @@ pub struct SliceHeader {
     pub slice_qp_delta: i32,
     /// `num_ref_idx_l0_active_minus1` (defaulting to PPS `num_ref_idx_l0_default_active_minus1`).
     pub num_ref_idx_l0_active_minus1: u32,
+    /// `num_ref_idx_l1_active_minus1` (defaulting to PPS `num_ref_idx_l1_default_active_minus1`).
+    pub num_ref_idx_l1_active_minus1: u32,
+    /// `direct_spatial_mv_pred_flag` (present in B slices; `true` by default).
+    pub direct_spatial_mv_pred_flag: bool,
+    /// `ref_pic_list_modification` entries `(idc, val)` for L0.
+    pub ref_pic_list_mod_l0: Vec<(u32, u32)>,
+    /// `ref_pic_list_modification` entries `(idc, val)` for L1.
+    pub ref_pic_list_mod_l1: Vec<(u32, u32)>,
     /// `cabac_init_idc` (`0..=2`, present in P/B CABAC slices; `0` otherwise).
     pub cabac_init_idc: u8,
 }
@@ -114,6 +122,10 @@ impl SliceHeader {
             pic_order_cnt_lsb,
             slice_qp_delta: 0,
             num_ref_idx_l0_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
+            num_ref_idx_l1_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
+            direct_spatial_mv_pred_flag: true,
+            ref_pic_list_mod_l0: Vec::new(),
+            ref_pic_list_mod_l1: Vec::new(),
             cabac_init_idc: 0,
         })
     }
@@ -140,13 +152,16 @@ impl SliceHeader {
             let _redundant_pic_cnt = br.read_ue()?;
         }
 
-        let mut num_ref_l1_active_minus1 = pps.num_ref_idx_l1_default_active_minus1;
+        if hdr.slice_type == SliceType::B {
+            hdr.direct_spatial_mv_pred_flag = br.read_bit()?;
+        }
+
         if matches!(hdr.slice_type, SliceType::P | SliceType::Sp | SliceType::B) {
             let num_ref_idx_active_override_flag = br.read_bit()?;
             if num_ref_idx_active_override_flag {
                 hdr.num_ref_idx_l0_active_minus1 = br.read_ue()?;
                 if hdr.slice_type == SliceType::B {
-                    num_ref_l1_active_minus1 = br.read_ue()?;
+                    hdr.num_ref_idx_l1_active_minus1 = br.read_ue()?;
                 }
             }
         }
@@ -158,7 +173,8 @@ impl SliceHeader {
                 if idc == 3 {
                     break;
                 }
-                let _ = br.read_ue()?;
+                let val = br.read_ue()?;
+                hdr.ref_pic_list_mod_l0.push((idc, val));
             }
         }
         if hdr.slice_type == SliceType::B && br.read_bit()? {
@@ -167,7 +183,8 @@ impl SliceHeader {
                 if idc == 3 {
                     break;
                 }
-                let _ = br.read_ue()?;
+                let val = br.read_ue()?;
+                hdr.ref_pic_list_mod_l1.push((idc, val));
             }
         }
 
@@ -179,7 +196,7 @@ impl SliceHeader {
                 br,
                 hdr.slice_type,
                 hdr.num_ref_idx_l0_active_minus1,
-                num_ref_l1_active_minus1,
+                hdr.num_ref_idx_l1_active_minus1,
             )?;
         }
 

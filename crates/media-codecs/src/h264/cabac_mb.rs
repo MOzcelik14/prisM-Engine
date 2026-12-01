@@ -12,15 +12,16 @@ use media_video::VideoFrame;
 use crate::h264::cabac::{CabacDecoder, ContextModel};
 use crate::h264::cabac_tables::{CABAC_NUM_CONTEXTS, init_cabac_contexts};
 use crate::h264::cavlc::ZIGZAG_4X4;
-use crate::h264::dpb::DecodedPictureBuffer;
+use crate::h264::dpb::ReferenceFrame;
 use crate::h264::intra::{
     Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
     predict_intra_4x4, predict_intra_8x8_chroma_with_tl, predict_intra_16x16,
 };
 use crate::h264::macroblock::{
     CHROMA_4X4_POS, LUMA_4X4_IDX, LUMA_4X4_POS, MacroblockContext, copy_mc_16x16, copy_mc_rect,
-    intra4x4_from_u8, parse_chroma_mode, read_4x4_neighbors, read_16x16_neighbors,
-    read_chroma_neighbors, resolve_ref_l0, write_chroma_8x8, write_ipcm_mb, write_luma_16x16,
+    copy_mc_rect_bi, implicit_bipred_weights, intra4x4_from_u8, parse_chroma_mode,
+    read_4x4_neighbors, read_16x16_neighbors, read_chroma_neighbors, write_chroma_8x8,
+    write_ipcm_mb, write_luma_16x16,
 };
 use crate::h264::slice::SliceType;
 use crate::h264::transform::{
@@ -33,6 +34,8 @@ enum CabacMbKind {
     I16x16,
     IPcm,
     PSkip,
+    BSkip,
+    BDirect,
     Inter,
 }
 
@@ -46,6 +49,19 @@ enum ResidualCat {
     ChromaAc = 4,
 }
 
+/// Parameters required to decode a CABAC B-slice.
+pub(crate) struct BSliceInfo<'a> {
+    pub ref_l0: &'a [ReferenceFrame],
+    pub ref_l1: &'a [ReferenceFrame],
+    pub num_ref_idx_l0_active_minus1: u32,
+    pub num_ref_idx_l1_active_minus1: u32,
+    pub cabac_init_idc: u8,
+    pub cur_poc: i32,
+    pub weighted_bipred_idc: u8,
+    pub direct_spatial_mv_pred_flag: bool,
+    pub direct_8x8_inference_flag: bool,
+}
+
 struct CabacMbState {
     mb_w: usize,
     ctxs: [ContextModel; CABAC_NUM_CONTEXTS],
@@ -54,8 +70,9 @@ struct CabacMbState {
     cbp_chroma: Vec<u8>,
     chroma_mode: Vec<u8>,
     prev_qp_delta_nz: bool,
-    abs_mvd_x: Vec<[u16; 16]>,
-    abs_mvd_y: Vec<[u16; 16]>,
+    abs_mvd_x: [Vec<[u16; 16]>; 2],
+    abs_mvd_y: [Vec<[u16; 16]>; 2],
+    is_direct_blk: Vec<[bool; 16]>,
     cbf_luma_dc: Vec<bool>,
     cbf_luma: Vec<[bool; 16]>,
     cbf_chroma_dc: Vec<[bool; 2]>,
@@ -70,16 +87,21 @@ impl CabacMbState {
         cabac_init_idc: u8,
         slice_qp: i32,
     ) -> Self {
+        let default_kind = match slice_type {
+            SliceType::B => CabacMbKind::BSkip,
+            _ => CabacMbKind::PSkip,
+        };
         Self {
             mb_w,
             ctxs: init_cabac_contexts(slice_type, cabac_init_idc, slice_qp),
-            mb_kind: vec![CabacMbKind::PSkip; total_mbs],
+            mb_kind: vec![default_kind; total_mbs],
             cbp_luma: vec![0; total_mbs],
             cbp_chroma: vec![0; total_mbs],
             chroma_mode: vec![0; total_mbs],
             prev_qp_delta_nz: false,
-            abs_mvd_x: vec![[0; 16]; total_mbs],
-            abs_mvd_y: vec![[0; 16]; total_mbs],
+            abs_mvd_x: [vec![[0; 16]; total_mbs], vec![[0; 16]; total_mbs]],
+            abs_mvd_y: [vec![[0; 16]; total_mbs], vec![[0; 16]; total_mbs]],
+            is_direct_blk: vec![[false; 16]; total_mbs],
             cbf_luma_dc: vec![false; total_mbs],
             cbf_luma: vec![[false; 16]; total_mbs],
             cbf_chroma_dc: vec![[false; 2]; total_mbs],
@@ -88,8 +110,9 @@ impl CabacMbState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set_rect_mvd(
+    fn set_rect_mvd_list(
         &mut self,
+        list: usize,
         mb_idx: usize,
         bx: usize,
         by: usize,
@@ -101,10 +124,37 @@ impl CabacMbState {
         for dy in 0..bh4 {
             for dx in 0..bw4 {
                 let blk = LUMA_4X4_IDX[by + dy][bx + dx];
-                self.abs_mvd_x[mb_idx][blk] = mx;
-                self.abs_mvd_y[mb_idx][blk] = my;
+                self.abs_mvd_x[list][mb_idx][blk] = mx;
+                self.abs_mvd_y[list][mb_idx][blk] = my;
             }
         }
+    }
+
+    fn set_rect_direct_blk(
+        &mut self,
+        mb_idx: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        val: bool,
+    ) {
+        for dy in 0..bh4 {
+            for dx in 0..bw4 {
+                self.is_direct_blk[mb_idx][LUMA_4X4_IDX[by + dy][bx + dx]] = val;
+            }
+        }
+    }
+
+    fn is_direct_at_4x4(&self, x4: isize, y4: isize) -> bool {
+        if x4 < 0 || y4 < 0 || x4 >= (self.mb_w * 4) as isize {
+            return false;
+        }
+        let ux = x4 as usize;
+        let uy = y4 as usize;
+        let mb_idx = (uy / 4) * self.mb_w + (ux / 4);
+        let blk = LUMA_4X4_IDX[uy % 4][ux % 4];
+        self.is_direct_blk[mb_idx][blk]
     }
 
     fn left_mb(&self, mb_x: usize, mb_y: usize) -> Option<usize> {
@@ -115,7 +165,7 @@ impl CabacMbState {
         (mb_y > 0).then(|| (mb_y - 1) * self.mb_w + mb_x)
     }
 
-    fn neighbor_mvd(&self, x4: isize, y4: isize, comp: usize) -> u16 {
+    fn neighbor_mvd_list(&self, list: usize, x4: isize, y4: isize, comp: usize) -> u16 {
         if x4 < 0 || y4 < 0 || x4 >= (self.mb_w * 4) as isize {
             return 0;
         }
@@ -124,10 +174,18 @@ impl CabacMbState {
         let mb_idx = (uy / 4) * self.mb_w + (ux / 4);
         let blk = LUMA_4X4_IDX[uy % 4][ux % 4];
         if comp == 0 {
-            self.abs_mvd_x[mb_idx][blk]
+            self.abs_mvd_x[list][mb_idx][blk]
         } else {
-            self.abs_mvd_y[mb_idx][blk]
+            self.abs_mvd_y[list][mb_idx][blk]
         }
+    }
+
+    fn clear_inter_mb(&mut self, mb_idx: usize) {
+        self.abs_mvd_x[0][mb_idx].fill(0);
+        self.abs_mvd_y[0][mb_idx].fill(0);
+        self.abs_mvd_x[1][mb_idx].fill(0);
+        self.abs_mvd_y[1][mb_idx].fill(0);
+        self.is_direct_blk[mb_idx].fill(false);
     }
 
     fn mark_ipcm(
@@ -145,25 +203,25 @@ impl CabacMbState {
         self.cbp_chroma[mb_idx] = 2;
         self.chroma_mode[mb_idx] = 0;
         self.prev_qp_delta_nz = false;
-        self.abs_mvd_x[mb_idx].fill(0);
-        self.abs_mvd_y[mb_idx].fill(0);
+        self.clear_inter_mb(mb_idx);
         self.cbf_luma_dc[mb_idx] = true;
         self.cbf_luma[mb_idx].fill(true);
         self.cbf_chroma_dc[mb_idx].fill(true);
         self.cbf_chroma_ac[mb_idx] = [[true; 4]; 2];
         mb_ctx.mb_is_intra[mb_idx] = true;
         mb_ctx.intra4x4_modes[mb_idx].fill(Intra4x4Mode::Dc);
-        mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (0, 0), -1);
+        mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 4, 4, (0, 0), -1);
+        mb_ctx.set_rect_mv_list(1, mb_x, mb_y, 0, 0, 4, 4, (0, 0), -1);
     }
 
-    fn mark_pskip(&mut self, mb_idx: usize) {
-        self.mb_kind[mb_idx] = CabacMbKind::PSkip;
+    fn mark_skip(&mut self, mb_idx: usize, kind: CabacMbKind) {
+        self.mb_kind[mb_idx] = kind;
         self.cbp_luma[mb_idx] = 0;
         self.cbp_chroma[mb_idx] = 0;
         self.chroma_mode[mb_idx] = 0;
         self.prev_qp_delta_nz = false;
-        self.abs_mvd_x[mb_idx].fill(0);
-        self.abs_mvd_y[mb_idx].fill(0);
+        self.clear_inter_mb(mb_idx);
+        self.is_direct_blk[mb_idx].fill(true);
         self.cbf_luma_dc[mb_idx] = false;
         self.cbf_luma[mb_idx].fill(false);
         self.cbf_chroma_dc[mb_idx].fill(false);
@@ -193,11 +251,10 @@ pub fn decode_cabac_i_slice(
 }
 
 /// Decodes a CABAC P-slice (`P_Skip`, `P_L0_*`, `P_8x8`, Intra-in-P) into `frame`.
-#[allow(clippy::too_many_arguments)]
-pub fn decode_cabac_p_slice(
+pub(crate) fn decode_cabac_p_slice(
     cabac: &mut CabacDecoder<'_>,
     frame: &mut VideoFrame,
-    dpb: &DecodedPictureBuffer,
+    ref_l0: &[ReferenceFrame],
     num_ref_idx_l0_active_minus1: u32,
     cabac_init_idc: u8,
     mb_ctx: &mut MacroblockContext,
@@ -215,12 +272,12 @@ pub fn decode_cabac_p_slice(
         let mb_y = mb_idx / mb_ctx.mb_w;
         if decode_mb_skip_flag(cabac, &mut st, mb_x, mb_y)? {
             let (mv_x, mv_y) = mb_ctx.predict_mv_pskip(mb_x, mb_y);
-            mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), 0);
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), 0);
             mb_ctx.mb_is_intra[mb_idx] = false;
             mb_ctx.mb_qps[mb_idx] = mb_ctx.qp as u8;
-            st.mark_pskip(mb_idx);
-            let ref_l0 = resolve_ref_l0(dpb, 0)?;
-            copy_mc_16x16(ref_l0, frame, mb_x, mb_y, mv_x, mv_y);
+            st.mark_skip(mb_idx, CabacMbKind::PSkip);
+            let r0 = get_ref_frame(ref_l0, 0, "L0")?;
+            copy_mc_16x16(r0, frame, mb_x, mb_y, mv_x, mv_y);
         } else {
             let b0 = cabac.decode_decision(&mut st.ctxs[14])?;
             if b0 == 0 {
@@ -228,7 +285,7 @@ pub fn decode_cabac_p_slice(
                     cabac,
                     &mut st,
                     frame,
-                    dpb,
+                    ref_l0,
                     num_ref_idx_l0_active_minus1,
                     mb_ctx,
                     mb_idx,
@@ -250,6 +307,86 @@ pub fn decode_cabac_p_slice(
     Ok(())
 }
 
+/// Decodes a CABAC B-slice (`B_Skip`, `B_Direct_16x16`, `B_*`, `B_8x8`, Intra-in-B) into `frame`.
+pub(crate) fn decode_cabac_b_slice(
+    cabac: &mut CabacDecoder<'_>,
+    frame: &mut VideoFrame,
+    info: &BSliceInfo<'_>,
+    mb_ctx: &mut MacroblockContext,
+    total_mbs: usize,
+) -> Result<()> {
+    let mut st = CabacMbState::new(
+        mb_ctx.mb_w,
+        total_mbs,
+        SliceType::B,
+        info.cabac_init_idc,
+        mb_ctx.qp,
+    );
+    for mb_idx in 0..total_mbs {
+        let mb_x = mb_idx % mb_ctx.mb_w;
+        let mb_y = mb_idx / mb_ctx.mb_w;
+        if decode_b_mb_skip_flag(cabac, &mut st, mb_x, mb_y)? {
+            st.mark_skip(mb_idx, CabacMbKind::BSkip);
+            mb_ctx.mb_is_intra[mb_idx] = false;
+            mb_ctx.mb_qps[mb_idx] = mb_ctx.qp as u8;
+            apply_direct_16x16(frame, info, mb_ctx, mb_idx, mb_x, mb_y)?;
+        } else {
+            let mb_type = decode_b_slice_mb_type(cabac, &mut st, mb_x, mb_y)?;
+            match mb_type {
+                0 => {
+                    st.mb_kind[mb_idx] = CabacMbKind::BDirect;
+                    st.clear_inter_mb(mb_idx);
+                    st.is_direct_blk[mb_idx].fill(true);
+                    mb_ctx.mb_is_intra[mb_idx] = false;
+                    mb_ctx.intra4x4_modes[mb_idx].fill(Intra4x4Mode::Dc);
+                    apply_direct_16x16(frame, info, mb_ctx, mb_idx, mb_x, mb_y)?;
+                    decode_cabac_inter_residual(cabac, &mut st, frame, mb_ctx, mb_idx, mb_x, mb_y)?;
+                }
+                1..=22 => {
+                    decode_cabac_b_inter_mb(
+                        cabac, &mut st, frame, info, mb_ctx, mb_idx, mb_x, mb_y, mb_type,
+                    )?;
+                }
+                23..=48 => {
+                    decode_cabac_intra_mb(
+                        cabac,
+                        &mut st,
+                        frame,
+                        mb_ctx,
+                        mb_idx,
+                        mb_x,
+                        mb_y,
+                        mb_type - 23,
+                    )?;
+                }
+                other => {
+                    return Err(MediaError::InvalidData(format!(
+                        "invalid CABAC B-slice mb_type {other}"
+                    )));
+                }
+            }
+        }
+        let eos = cabac.decode_terminate()?;
+        if eos == 1 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn get_ref_frame<'a>(
+    refs: &'a [ReferenceFrame],
+    idx: u32,
+    list_name: &str,
+) -> Result<&'a VideoFrame> {
+    refs.get(idx as usize).map(|r| &r.frame).ok_or_else(|| {
+        MediaError::InvalidData(format!(
+            "H.264 {list_name} reference index {idx} out of range (len={})",
+            refs.len()
+        ))
+    })
+}
+
 fn decode_mb_skip_flag(
     cabac: &mut CabacDecoder<'_>,
     st: &mut CabacMbState,
@@ -263,6 +400,85 @@ fn decode_mb_skip_flag(
         .top_mb(mb_x, mb_y)
         .map_or(0, |idx| usize::from(st.mb_kind[idx] != CabacMbKind::PSkip));
     Ok(cabac.decode_decision(&mut st.ctxs[11 + a + b])? != 0)
+}
+
+fn decode_b_mb_skip_flag(
+    cabac: &mut CabacDecoder<'_>,
+    st: &mut CabacMbState,
+    mb_x: usize,
+    mb_y: usize,
+) -> Result<bool> {
+    let a = st
+        .left_mb(mb_x, mb_y)
+        .map_or(0, |idx| usize::from(st.mb_kind[idx] != CabacMbKind::BSkip));
+    let b = st
+        .top_mb(mb_x, mb_y)
+        .map_or(0, |idx| usize::from(st.mb_kind[idx] != CabacMbKind::BSkip));
+    Ok(cabac.decode_decision(&mut st.ctxs[24 + a + b])? != 0)
+}
+
+fn decode_b_slice_mb_type(
+    cabac: &mut CabacDecoder<'_>,
+    st: &mut CabacMbState,
+    mb_x: usize,
+    mb_y: usize,
+) -> Result<u32> {
+    let non_direct = |idx: usize| -> usize {
+        usize::from(!matches!(
+            st.mb_kind[idx],
+            CabacMbKind::BSkip | CabacMbKind::BDirect
+        ))
+    };
+    let a = st.left_mb(mb_x, mb_y).map_or(0, non_direct);
+    let b = st.top_mb(mb_x, mb_y).map_or(0, non_direct);
+    if cabac.decode_decision(&mut st.ctxs[27 + a + b])? == 0 {
+        return Ok(0); // B_Direct_16x16
+    }
+    if cabac.decode_decision(&mut st.ctxs[30])? == 0 {
+        return Ok(1 + u32::from(cabac.decode_decision(&mut st.ctxs[32])?));
+    }
+    if cabac.decode_decision(&mut st.ctxs[31])? == 0 {
+        let b3 = u32::from(cabac.decode_decision(&mut st.ctxs[32])?);
+        let b4 = u32::from(cabac.decode_decision(&mut st.ctxs[32])?);
+        let b5 = u32::from(cabac.decode_decision(&mut st.ctxs[32])?);
+        return Ok(3 + ((b3 << 2) | (b4 << 1) | b5));
+    }
+    if cabac.decode_decision(&mut st.ctxs[32])? == 0 {
+        let b4 = u32::from(cabac.decode_decision(&mut st.ctxs[32])?);
+        let b5 = u32::from(cabac.decode_decision(&mut st.ctxs[32])?);
+        let b6 = u32::from(cabac.decode_decision(&mut st.ctxs[32])?);
+        return Ok(12 + ((b4 << 2) | (b5 << 1) | b6));
+    }
+    if cabac.decode_decision(&mut st.ctxs[32])? != 0 {
+        return if cabac.decode_decision(&mut st.ctxs[32])? == 0 {
+            Ok(11) // B_L1_L0_8x16
+        } else {
+            Ok(22) // B_8x8
+        };
+    }
+    if cabac.decode_decision(&mut st.ctxs[32])? == 0 {
+        return Ok(20 + u32::from(cabac.decode_decision(&mut st.ctxs[32])?));
+    }
+    // Intra-in-B prefix `111101`, followed by Intra suffix (offset by +23).
+    decode_b_intra_mb_type(cabac, st).map(|v| 23 + v)
+}
+
+fn decode_b_intra_mb_type(cabac: &mut CabacDecoder<'_>, st: &mut CabacMbState) -> Result<u32> {
+    if cabac.decode_decision(&mut st.ctxs[32])? == 0 {
+        return Ok(0);
+    }
+    if cabac.decode_terminate()? == 1 {
+        return Ok(25);
+    }
+    let cbp_luma = u32::from(cabac.decode_decision(&mut st.ctxs[33])?) * 12;
+    let cbp_chroma = if cabac.decode_decision(&mut st.ctxs[34])? == 0 {
+        0
+    } else {
+        1 + u32::from(cabac.decode_decision(&mut st.ctxs[34])?)
+    };
+    let pred_b0 = u32::from(cabac.decode_decision(&mut st.ctxs[35])?);
+    let pred_b1 = u32::from(cabac.decode_decision(&mut st.ctxs[35])?);
+    Ok(1 + cbp_luma + cbp_chroma * 4 + ((pred_b0 << 1) | pred_b1))
 }
 
 fn decode_i_slice_mb_type(
@@ -328,9 +544,9 @@ fn decode_cabac_intra_mb(
     mb_type: u32,
 ) -> Result<()> {
     mb_ctx.mb_is_intra[mb_idx] = true;
-    mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (0, 0), -1);
-    st.abs_mvd_x[mb_idx].fill(0);
-    st.abs_mvd_y[mb_idx].fill(0);
+    mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 4, 4, (0, 0), -1);
+    mb_ctx.set_rect_mv_list(1, mb_x, mb_y, 0, 0, 4, 4, (0, 0), -1);
+    st.clear_inter_mb(mb_idx);
 
     match mb_type {
         0 => decode_cabac_i4x4(cabac, st, frame, mb_ctx, mb_idx, mb_x, mb_y),
@@ -542,12 +758,778 @@ fn decode_cabac_i16x16(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BPredDir {
+    L0,
+    L1,
+    Bi,
+}
+
+impl BPredDir {
+    fn uses_l0(self) -> bool {
+        matches!(self, Self::L0 | Self::Bi)
+    }
+
+    fn uses_l1(self) -> bool {
+        matches!(self, Self::L1 | Self::Bi)
+    }
+}
+
+const B_PART_DIRS: [(BPredDir, BPredDir); 9] = [
+    (BPredDir::L0, BPredDir::L0),
+    (BPredDir::L1, BPredDir::L1),
+    (BPredDir::L0, BPredDir::L1),
+    (BPredDir::L1, BPredDir::L0),
+    (BPredDir::L0, BPredDir::Bi),
+    (BPredDir::L1, BPredDir::Bi),
+    (BPredDir::Bi, BPredDir::L0),
+    (BPredDir::Bi, BPredDir::L1),
+    (BPredDir::Bi, BPredDir::Bi),
+];
+
+#[derive(Clone, Copy)]
+struct BSubMbSpec {
+    dir: Option<BPredDir>,
+    pw4: usize,
+    ph4: usize,
+    cols: usize,
+    rows: usize,
+}
+
+const B_SUB_MB_SPECS: [BSubMbSpec; 13] = [
+    BSubMbSpec {
+        dir: None,
+        pw4: 1,
+        ph4: 1,
+        cols: 2,
+        rows: 2,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L0),
+        pw4: 2,
+        ph4: 2,
+        cols: 1,
+        rows: 1,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L1),
+        pw4: 2,
+        ph4: 2,
+        cols: 1,
+        rows: 1,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::Bi),
+        pw4: 2,
+        ph4: 2,
+        cols: 1,
+        rows: 1,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L0),
+        pw4: 2,
+        ph4: 1,
+        cols: 1,
+        rows: 2,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L0),
+        pw4: 1,
+        ph4: 2,
+        cols: 2,
+        rows: 1,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L1),
+        pw4: 2,
+        ph4: 1,
+        cols: 1,
+        rows: 2,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L1),
+        pw4: 1,
+        ph4: 2,
+        cols: 2,
+        rows: 1,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::Bi),
+        pw4: 2,
+        ph4: 1,
+        cols: 1,
+        rows: 2,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::Bi),
+        pw4: 1,
+        ph4: 2,
+        cols: 2,
+        rows: 1,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L0),
+        pw4: 1,
+        ph4: 1,
+        cols: 2,
+        rows: 2,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::L1),
+        pw4: 1,
+        ph4: 1,
+        cols: 2,
+        rows: 2,
+    },
+    BSubMbSpec {
+        dir: Some(BPredDir::Bi),
+        pw4: 1,
+        ph4: 1,
+        cols: 2,
+        rows: 2,
+    },
+];
+
+struct DirectBase {
+    ref0: i8,
+    ref1: i8,
+    mv0: (i32, i32),
+    mv1: (i32, i32),
+    direct_zero: bool,
+}
+
+fn min_non_negative_ref(r_a: i8, r_b: i8, r_c: i8) -> i8 {
+    let mut best = i8::MAX;
+    for r in [r_a, r_b, r_c] {
+        if r >= 0 && r < best {
+            best = r;
+        }
+    }
+    if best == i8::MAX { -1 } else { best }
+}
+
+fn col_zero_at(info: &BSliceInfo<'_>, mb_idx: usize, blk: usize) -> bool {
+    info.ref_l1
+        .first()
+        .and_then(|col| col.col_zero.get(mb_idx))
+        .is_some_and(|flags| flags[blk])
+}
+
+fn derive_spatial_direct_base(
+    mb_ctx: &MacroblockContext,
+    info: &BSliceInfo<'_>,
+    mb_x: usize,
+    mb_y: usize,
+) -> Result<DirectBase> {
+    if !info.direct_spatial_mv_pred_flag {
+        return Err(MediaError::UnsupportedFormat(
+            "H.264 temporal direct prediction is not implemented".to_owned(),
+        ));
+    }
+    let x4 = (mb_x * 4) as isize;
+    let y4 = (mb_y * 4) as isize;
+    let derive_ref = |list: usize| {
+        let ra = mb_ctx.ref_at_4x4_list(list, x4 - 1, y4).unwrap_or(-1);
+        let rb = mb_ctx.ref_at_4x4_list(list, x4, y4 - 1).unwrap_or(-1);
+        let rc = mb_ctx
+            .neighbor_c_or_d_list(list, mb_x, mb_y, 0, 0, 4)
+            .map_or(-1, |(_, r)| r);
+        min_non_negative_ref(ra, rb, rc)
+    };
+    let ref0 = derive_ref(0);
+    let ref1 = derive_ref(1);
+    if ref0 < 0 && ref1 < 0 {
+        return Ok(DirectBase {
+            ref0: 0,
+            ref1: 0,
+            mv0: (0, 0),
+            mv1: (0, 0),
+            direct_zero: true,
+        });
+    }
+    let mv0 = if ref0 >= 0 {
+        mb_ctx.predict_mv_4x4_list(0, mb_x, mb_y, 0, 0, 4, ref0)
+    } else {
+        (0, 0)
+    };
+    let mv1 = if ref1 >= 0 {
+        mb_ctx.predict_mv_4x4_list(1, mb_x, mb_y, 0, 0, 4, ref1)
+    } else {
+        (0, 0)
+    };
+    Ok(DirectBase {
+        ref0,
+        ref1,
+        mv0,
+        mv1,
+        direct_zero: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_direct_quadrant(
+    info: &BSliceInfo<'_>,
+    mb_ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_x: usize,
+    mb_y: usize,
+    base: &DirectBase,
+    bx: usize,
+    by: usize,
+) {
+    if info.direct_8x8_inference_flag {
+        let corner_blk = LUMA_4X4_IDX[(by / 2) * 3][(bx / 2) * 3];
+        let col_zero = !base.direct_zero && col_zero_at(info, mb_idx, corner_blk);
+        let mv0 = if col_zero && base.ref0 == 0 {
+            (0, 0)
+        } else {
+            base.mv0
+        };
+        let mv1 = if col_zero && base.ref1 == 0 {
+            (0, 0)
+        } else {
+            base.mv1
+        };
+        mb_ctx.set_rect_mv_list(0, mb_x, mb_y, bx, by, 2, 2, mv0, base.ref0);
+        mb_ctx.set_rect_mv_list(1, mb_x, mb_y, bx, by, 2, 2, mv1, base.ref1);
+    } else {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let blk = LUMA_4X4_IDX[by + dy][bx + dx];
+                let col_zero = !base.direct_zero && col_zero_at(info, mb_idx, blk);
+                let mv0 = if col_zero && base.ref0 == 0 {
+                    (0, 0)
+                } else {
+                    base.mv0
+                };
+                let mv1 = if col_zero && base.ref1 == 0 {
+                    (0, 0)
+                } else {
+                    base.mv1
+                };
+                mb_ctx.set_rect_mv_list(0, mb_x, mb_y, bx + dx, by + dy, 1, 1, mv0, base.ref0);
+                mb_ctx.set_rect_mv_list(1, mb_x, mb_y, bx + dx, by + dy, 1, 1, mv1, base.ref1);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_direct_quadrant(
+    frame: &mut VideoFrame,
+    info: &BSliceInfo<'_>,
+    mb_ctx: &MacroblockContext,
+    mb_x: usize,
+    mb_y: usize,
+    bx: usize,
+    by: usize,
+) -> Result<()> {
+    let step = if info.direct_8x8_inference_flag { 2 } else { 1 };
+    let px_size = step * 4;
+    for dy in (0..2).step_by(step) {
+        for dx in (0..2).step_by(step) {
+            let x4 = (mb_x * 4 + bx + dx) as isize;
+            let y4 = (mb_y * 4 + by + dy) as isize;
+            let (mv0, ref0) = mb_ctx
+                .get_4x4_mv_ref_list(0, x4, y4)
+                .unwrap_or(((0, 0), -1));
+            let (mv1, ref1) = mb_ctx
+                .get_4x4_mv_ref_list(1, x4, y4)
+                .unwrap_or(((0, 0), -1));
+            let dir = match (ref0 >= 0, ref1 >= 0) {
+                (true, false) => BPredDir::L0,
+                (false, true) => BPredDir::L1,
+                (true, true) | (false, false) => BPredDir::Bi,
+            };
+            render_b_mc(
+                frame,
+                info,
+                mb_x * 16 + (bx + dx) * 4,
+                mb_y * 16 + (by + dy) * 4,
+                px_size,
+                px_size,
+                dir,
+                ref0.max(0) as u32,
+                ref1.max(0) as u32,
+                mv0,
+                mv1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_direct_16x16(
+    frame: &mut VideoFrame,
+    info: &BSliceInfo<'_>,
+    mb_ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_x: usize,
+    mb_y: usize,
+) -> Result<()> {
+    let base = derive_spatial_direct_base(mb_ctx, info, mb_x, mb_y)?;
+    for (bx, by) in [(0, 0), (2, 0), (0, 2), (2, 2)] {
+        populate_direct_quadrant(info, mb_ctx, mb_idx, mb_x, mb_y, &base, bx, by);
+        render_direct_quadrant(frame, info, mb_ctx, mb_x, mb_y, bx, by)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_b_mc(
+    frame: &mut VideoFrame,
+    info: &BSliceInfo<'_>,
+    dst_x: usize,
+    dst_y: usize,
+    bw: usize,
+    bh: usize,
+    dir: BPredDir,
+    ref0: u32,
+    ref1: u32,
+    mv0: (i32, i32),
+    mv1: (i32, i32),
+) -> Result<()> {
+    match dir {
+        BPredDir::L0 => {
+            let r0 = get_ref_frame(info.ref_l0, ref0, "L0")?;
+            copy_mc_rect(r0, frame, dst_x, dst_y, bw, bh, mv0.0, mv0.1);
+        }
+        BPredDir::L1 => {
+            let r1 = get_ref_frame(info.ref_l1, ref1, "L1")?;
+            copy_mc_rect(r1, frame, dst_x, dst_y, bw, bh, mv1.0, mv1.1);
+        }
+        BPredDir::Bi => {
+            let r0_entry = info.ref_l0.get(ref0 as usize).ok_or_else(|| {
+                MediaError::InvalidData(format!(
+                    "H.264 L0 reference index {ref0} out of range (len={})",
+                    info.ref_l0.len()
+                ))
+            })?;
+            let r1_entry = info.ref_l1.get(ref1 as usize).ok_or_else(|| {
+                MediaError::InvalidData(format!(
+                    "H.264 L1 reference index {ref1} out of range (len={})",
+                    info.ref_l1.len()
+                ))
+            })?;
+            let weights = if info.weighted_bipred_idc == 2 {
+                implicit_bipred_weights(info.cur_poc, r0_entry.poc, r1_entry.poc)
+            } else {
+                (32, 32)
+            };
+            copy_mc_rect_bi(
+                &r0_entry.frame,
+                &r1_entry.frame,
+                frame,
+                dst_x,
+                dst_y,
+                bw,
+                bh,
+                mv0,
+                mv1,
+                weights,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum BPartShape {
+    One16x16,
+    Two16x8,
+    Two8x16,
+}
+
+#[derive(Clone, Copy)]
+struct BPartSpec {
+    bx: usize,
+    by: usize,
+    bw4: usize,
+    bh4: usize,
+    dir: BPredDir,
+}
+
+fn build_b_parts(mb_type: u32) -> (BPartShape, [BPartSpec; 2], usize) {
+    let empty = BPartSpec {
+        bx: 0,
+        by: 0,
+        bw4: 0,
+        bh4: 0,
+        dir: BPredDir::L0,
+    };
+    match mb_type {
+        1 => (
+            BPartShape::One16x16,
+            [
+                BPartSpec {
+                    bx: 0,
+                    by: 0,
+                    bw4: 4,
+                    bh4: 4,
+                    dir: BPredDir::L0,
+                },
+                empty,
+            ],
+            1,
+        ),
+        2 => (
+            BPartShape::One16x16,
+            [
+                BPartSpec {
+                    bx: 0,
+                    by: 0,
+                    bw4: 4,
+                    bh4: 4,
+                    dir: BPredDir::L1,
+                },
+                empty,
+            ],
+            1,
+        ),
+        3 => (
+            BPartShape::One16x16,
+            [
+                BPartSpec {
+                    bx: 0,
+                    by: 0,
+                    bw4: 4,
+                    bh4: 4,
+                    dir: BPredDir::Bi,
+                },
+                empty,
+            ],
+            1,
+        ),
+        4..=21 => {
+            let (d0, d1) = B_PART_DIRS[((mb_type - 4) / 2) as usize];
+            if mb_type % 2 == 0 {
+                (
+                    BPartShape::Two16x8,
+                    [
+                        BPartSpec {
+                            bx: 0,
+                            by: 0,
+                            bw4: 4,
+                            bh4: 2,
+                            dir: d0,
+                        },
+                        BPartSpec {
+                            bx: 0,
+                            by: 2,
+                            bw4: 4,
+                            bh4: 2,
+                            dir: d1,
+                        },
+                    ],
+                    2,
+                )
+            } else {
+                (
+                    BPartShape::Two8x16,
+                    [
+                        BPartSpec {
+                            bx: 0,
+                            by: 0,
+                            bw4: 2,
+                            bh4: 4,
+                            dir: d0,
+                        },
+                        BPartSpec {
+                            bx: 2,
+                            by: 0,
+                            bw4: 2,
+                            bh4: 4,
+                            dir: d1,
+                        },
+                    ],
+                    2,
+                )
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_cabac_b_inter_mb(
+    cabac: &mut CabacDecoder<'_>,
+    st: &mut CabacMbState,
+    frame: &mut VideoFrame,
+    info: &BSliceInfo<'_>,
+    mb_ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_x: usize,
+    mb_y: usize,
+    mb_type: u32,
+) -> Result<()> {
+    st.mb_kind[mb_idx] = CabacMbKind::Inter;
+    st.clear_inter_mb(mb_idx);
+    mb_ctx.mb_is_intra[mb_idx] = false;
+    mb_ctx.intra4x4_modes[mb_idx].fill(Intra4x4Mode::Dc);
+
+    if mb_type == 22 {
+        decode_cabac_b8x8(cabac, st, frame, info, mb_ctx, mb_idx, mb_x, mb_y)?;
+        return decode_cabac_inter_residual(cabac, st, frame, mb_ctx, mb_idx, mb_x, mb_y);
+    }
+
+    let (shape, parts, nparts) = build_b_parts(mb_type);
+    let mut refs = [[-1_i8; 2]; 2];
+    for (list, active_minus1) in [
+        (0_usize, info.num_ref_idx_l0_active_minus1),
+        (1_usize, info.num_ref_idx_l1_active_minus1),
+    ] {
+        for (p, part) in parts[..nparts].iter().enumerate() {
+            let uses = if list == 0 {
+                part.dir.uses_l0()
+            } else {
+                part.dir.uses_l1()
+            };
+            if uses {
+                let r = decode_ref_idx_list(
+                    cabac,
+                    st,
+                    mb_ctx,
+                    list,
+                    active_minus1,
+                    mb_x,
+                    mb_y,
+                    part.bx,
+                    part.by,
+                )? as i8;
+                refs[list][p] = r;
+                mb_ctx.set_rect_mv_list(
+                    list,
+                    mb_x,
+                    mb_y,
+                    part.bx,
+                    part.by,
+                    part.bw4,
+                    part.bh4,
+                    (0, 0),
+                    r,
+                );
+            }
+        }
+    }
+
+    let mut mvs = [[(0_i32, 0_i32); 2]; 2];
+    for list in [0_usize, 1_usize] {
+        for (p, part) in parts[..nparts].iter().enumerate() {
+            let uses = if list == 0 {
+                part.dir.uses_l0()
+            } else {
+                part.dir.uses_l1()
+            };
+            if !uses {
+                continue;
+            }
+            let cur_ref = refs[list][p];
+            let (mvp_x, mvp_y) = match shape {
+                BPartShape::One16x16 => {
+                    mb_ctx.predict_mv_4x4_list(list, mb_x, mb_y, 0, 0, 4, cur_ref)
+                }
+                BPartShape::Two16x8 => mb_ctx.predict_mv_16x8_list(list, mb_x, mb_y, p, cur_ref),
+                BPartShape::Two8x16 => mb_ctx.predict_mv_8x16_list(list, mb_x, mb_y, p, cur_ref),
+            };
+            let (dx, ax) = decode_mvd_list(cabac, st, list, mb_x, mb_y, part.bx, part.by, 0)?;
+            let (dy, ay) = decode_mvd_list(cabac, st, list, mb_x, mb_y, part.bx, part.by, 1)?;
+            let mv = (mvp_x + dx, mvp_y + dy);
+            mvs[list][p] = mv;
+            mb_ctx.set_rect_mv_list(
+                list, mb_x, mb_y, part.bx, part.by, part.bw4, part.bh4, mv, cur_ref,
+            );
+            st.set_rect_mvd_list(list, mb_idx, part.bx, part.by, part.bw4, part.bh4, ax, ay);
+        }
+    }
+
+    for (p, part) in parts[..nparts].iter().enumerate() {
+        render_b_mc(
+            frame,
+            info,
+            mb_x * 16 + part.bx * 4,
+            mb_y * 16 + part.by * 4,
+            part.bw4 * 4,
+            part.bh4 * 4,
+            part.dir,
+            refs[0][p].max(0) as u32,
+            refs[1][p].max(0) as u32,
+            mvs[0][p],
+            mvs[1][p],
+        )?;
+    }
+
+    decode_cabac_inter_residual(cabac, st, frame, mb_ctx, mb_idx, mb_x, mb_y)
+}
+
+fn decode_b_sub_mb_type(cabac: &mut CabacDecoder<'_>, st: &mut CabacMbState) -> Result<u8> {
+    if cabac.decode_decision(&mut st.ctxs[36])? == 0 {
+        return Ok(0); // B_Direct_8x8
+    }
+    if cabac.decode_decision(&mut st.ctxs[37])? == 0 {
+        return Ok(1 + cabac.decode_decision(&mut st.ctxs[39])?);
+    }
+    if cabac.decode_decision(&mut st.ctxs[38])? == 0 {
+        let b3 = cabac.decode_decision(&mut st.ctxs[39])?;
+        let b4 = cabac.decode_decision(&mut st.ctxs[39])?;
+        return Ok(3 + ((b3 << 1) | b4));
+    }
+    if cabac.decode_decision(&mut st.ctxs[39])? == 0 {
+        let b4 = cabac.decode_decision(&mut st.ctxs[39])?;
+        let b5 = cabac.decode_decision(&mut st.ctxs[39])?;
+        return Ok(7 + ((b4 << 1) | b5));
+    }
+    Ok(11 + cabac.decode_decision(&mut st.ctxs[39])?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_b8x8_sub_mbs(
+    frame: &mut VideoFrame,
+    info: &BSliceInfo<'_>,
+    mb_ctx: &MacroblockContext,
+    mb_x: usize,
+    mb_y: usize,
+    sub_types: [u8; 4],
+    refs: [[i8; 4]; 2],
+    mvs: &[[[(i32, i32); 4]; 4]; 2],
+) -> Result<()> {
+    for (sub_idx, &sub_t) in sub_types.iter().enumerate() {
+        let bx = (sub_idx % 2) * 2;
+        let by = (sub_idx / 2) * 2;
+        let spec = B_SUB_MB_SPECS[sub_t as usize];
+        let Some(dir) = spec.dir else {
+            render_direct_quadrant(frame, info, mb_ctx, mb_x, mb_y, bx, by)?;
+            continue;
+        };
+        let r0 = refs[0][sub_idx].max(0) as u32;
+        let r1 = refs[1][sub_idx].max(0) as u32;
+        for py in 0..spec.rows {
+            for px in 0..spec.cols {
+                let idx = py * spec.cols + px;
+                render_b_mc(
+                    frame,
+                    info,
+                    mb_x * 16 + (bx + px * spec.pw4) * 4,
+                    mb_y * 16 + (by + py * spec.ph4) * 4,
+                    spec.pw4 * 4,
+                    spec.ph4 * 4,
+                    dir,
+                    r0,
+                    r1,
+                    mvs[0][sub_idx][idx],
+                    mvs[1][sub_idx][idx],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_cabac_b8x8(
+    cabac: &mut CabacDecoder<'_>,
+    st: &mut CabacMbState,
+    frame: &mut VideoFrame,
+    info: &BSliceInfo<'_>,
+    mb_ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_x: usize,
+    mb_y: usize,
+) -> Result<()> {
+    let mut sub_types = [0_u8; 4];
+    for slot in &mut sub_types {
+        *slot = decode_b_sub_mb_type(cabac, st)?;
+    }
+
+    if sub_types.contains(&0) {
+        let base = derive_spatial_direct_base(mb_ctx, info, mb_x, mb_y)?;
+        for (sub_idx, &sub_t) in sub_types.iter().enumerate() {
+            if sub_t == 0 {
+                let bx = (sub_idx % 2) * 2;
+                let by = (sub_idx / 2) * 2;
+                st.set_rect_direct_blk(mb_idx, bx, by, 2, 2, true);
+                populate_direct_quadrant(info, mb_ctx, mb_idx, mb_x, mb_y, &base, bx, by);
+            }
+        }
+    }
+
+    let mut refs = [[-1_i8; 4]; 2];
+    for (list, active_minus1) in [
+        (0_usize, info.num_ref_idx_l0_active_minus1),
+        (1_usize, info.num_ref_idx_l1_active_minus1),
+    ] {
+        for (sub_idx, &sub_t) in sub_types.iter().enumerate() {
+            let Some(dir) = B_SUB_MB_SPECS[sub_t as usize].dir else {
+                continue;
+            };
+            let uses = if list == 0 {
+                dir.uses_l0()
+            } else {
+                dir.uses_l1()
+            };
+            if uses {
+                let bx = (sub_idx % 2) * 2;
+                let by = (sub_idx / 2) * 2;
+                let r = decode_ref_idx_list(
+                    cabac,
+                    st,
+                    mb_ctx,
+                    list,
+                    active_minus1,
+                    mb_x,
+                    mb_y,
+                    bx,
+                    by,
+                )? as i8;
+                refs[list][sub_idx] = r;
+                mb_ctx.set_rect_mv_list(list, mb_x, mb_y, bx, by, 2, 2, (0, 0), r);
+            }
+        }
+    }
+
+    let mut mvs = [[[(0_i32, 0_i32); 4]; 4]; 2];
+    for list in [0_usize, 1_usize] {
+        for (sub_idx, &sub_t) in sub_types.iter().enumerate() {
+            let spec = B_SUB_MB_SPECS[sub_t as usize];
+            let Some(dir) = spec.dir else { continue };
+            let uses = if list == 0 {
+                dir.uses_l0()
+            } else {
+                dir.uses_l1()
+            };
+            if !uses {
+                continue;
+            }
+            let bx = (sub_idx % 2) * 2;
+            let by = (sub_idx / 2) * 2;
+            let cur_ref = refs[list][sub_idx];
+            for py in 0..spec.rows {
+                for px in 0..spec.cols {
+                    let sbx = bx + px * spec.pw4;
+                    let sby = by + py * spec.ph4;
+                    let (mvp_x, mvp_y) =
+                        mb_ctx.predict_mv_4x4_list(list, mb_x, mb_y, sbx, sby, spec.pw4, cur_ref);
+                    let (dx, ax) = decode_mvd_list(cabac, st, list, mb_x, mb_y, sbx, sby, 0)?;
+                    let (dy, ay) = decode_mvd_list(cabac, st, list, mb_x, mb_y, sbx, sby, 1)?;
+                    let mv = (mvp_x + dx, mvp_y + dy);
+                    mvs[list][sub_idx][py * spec.cols + px] = mv;
+                    mb_ctx.set_rect_mv_list(
+                        list, mb_x, mb_y, sbx, sby, spec.pw4, spec.ph4, mv, cur_ref,
+                    );
+                    st.set_rect_mvd_list(list, mb_idx, sbx, sby, spec.pw4, spec.ph4, ax, ay);
+                }
+            }
+        }
+    }
+
+    render_b8x8_sub_mbs(frame, info, mb_ctx, mb_x, mb_y, sub_types, refs, &mvs)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn decode_cabac_inter_mb(
     cabac: &mut CabacDecoder<'_>,
     st: &mut CabacMbState,
     frame: &mut VideoFrame,
-    dpb: &DecodedPictureBuffer,
+    ref_l0_list: &[ReferenceFrame],
     num_ref_idx_l0_active_minus1: u32,
     mb_ctx: &mut MacroblockContext,
     mb_idx: usize,
@@ -555,6 +1537,7 @@ fn decode_cabac_inter_mb(
     mb_y: usize,
 ) -> Result<()> {
     st.mb_kind[mb_idx] = CabacMbKind::Inter;
+    st.clear_inter_mb(mb_idx);
     mb_ctx.mb_is_intra[mb_idx] = false;
     mb_ctx.intra4x4_modes[mb_idx].fill(Intra4x4Mode::Dc);
 
@@ -573,64 +1556,67 @@ fn decode_cabac_inter_mb(
 
     match p_type {
         0 => {
-            let ref_idx = decode_ref_idx(
+            let ref_idx = decode_ref_idx_list(
                 cabac,
                 st,
                 mb_ctx,
+                0,
                 num_ref_idx_l0_active_minus1,
                 mb_x,
                 mb_y,
                 0,
                 0,
             )?;
-            let ref_l0 = resolve_ref_l0(dpb, ref_idx)?;
+            let ref_l0 = get_ref_frame(ref_l0_list, ref_idx, "L0")?;
             let (mvp_x, mvp_y) = mb_ctx.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, ref_idx as i8);
-            let (dx, ax) = decode_mvd(cabac, st, mb_x, mb_y, 0, 0, 0)?;
-            let (dy, ay) = decode_mvd(cabac, st, mb_x, mb_y, 0, 0, 1)?;
+            let (dx, ax) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 0, 0)?;
+            let (dy, ay) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 0, 1)?;
             let mv_x = mvp_x + dx;
             let mv_y = mvp_y + dy;
-            mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), ref_idx as i8);
-            st.set_rect_mvd(mb_idx, 0, 0, 4, 4, ax, ay);
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), ref_idx as i8);
+            st.set_rect_mvd_list(0, mb_idx, 0, 0, 4, 4, ax, ay);
             copy_mc_rect(ref_l0, frame, mb_x * 16, mb_y * 16, 16, 16, mv_x, mv_y);
         }
         1 => {
-            let ref0 = decode_ref_idx(
+            let ref0 = decode_ref_idx_list(
                 cabac,
                 st,
                 mb_ctx,
+                0,
                 num_ref_idx_l0_active_minus1,
                 mb_x,
                 mb_y,
                 0,
                 0,
             )?;
-            mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 2, (0, 0), ref0 as i8);
-            let ref1 = decode_ref_idx(
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 4, 2, (0, 0), ref0 as i8);
+            let ref1 = decode_ref_idx_list(
                 cabac,
                 st,
                 mb_ctx,
+                0,
                 num_ref_idx_l0_active_minus1,
                 mb_x,
                 mb_y,
                 0,
                 2,
             )?;
-            let r0_frame = resolve_ref_l0(dpb, ref0)?;
-            let r1_frame = resolve_ref_l0(dpb, ref1)?;
+            let r0_frame = get_ref_frame(ref_l0_list, ref0, "L0")?;
+            let r1_frame = get_ref_frame(ref_l0_list, ref1, "L0")?;
 
             let (mvp0_x, mvp0_y) = mb_ctx.predict_mv_16x8(mb_x, mb_y, 0, ref0 as i8);
-            let (dx0, ax0) = decode_mvd(cabac, st, mb_x, mb_y, 0, 0, 0)?;
-            let (dy0, ay0) = decode_mvd(cabac, st, mb_x, mb_y, 0, 0, 1)?;
+            let (dx0, ax0) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 0, 0)?;
+            let (dy0, ay0) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 0, 1)?;
             let mv0 = (mvp0_x + dx0, mvp0_y + dy0);
-            mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 2, mv0, ref0 as i8);
-            st.set_rect_mvd(mb_idx, 0, 0, 4, 2, ax0, ay0);
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 4, 2, mv0, ref0 as i8);
+            st.set_rect_mvd_list(0, mb_idx, 0, 0, 4, 2, ax0, ay0);
 
             let (mvp1_x, mvp1_y) = mb_ctx.predict_mv_16x8(mb_x, mb_y, 1, ref1 as i8);
-            let (dx1, ax1) = decode_mvd(cabac, st, mb_x, mb_y, 0, 2, 0)?;
-            let (dy1, ay1) = decode_mvd(cabac, st, mb_x, mb_y, 0, 2, 1)?;
+            let (dx1, ax1) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 2, 0)?;
+            let (dy1, ay1) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 2, 1)?;
             let mv1 = (mvp1_x + dx1, mvp1_y + dy1);
-            mb_ctx.set_rect_mv(mb_x, mb_y, 0, 2, 4, 2, mv1, ref1 as i8);
-            st.set_rect_mvd(mb_idx, 0, 2, 4, 2, ax1, ay1);
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 2, 4, 2, mv1, ref1 as i8);
+            st.set_rect_mvd_list(0, mb_idx, 0, 2, 4, 2, ax1, ay1);
 
             copy_mc_rect(r0_frame, frame, mb_x * 16, mb_y * 16, 16, 8, mv0.0, mv0.1);
             copy_mc_rect(
@@ -645,43 +1631,45 @@ fn decode_cabac_inter_mb(
             );
         }
         2 => {
-            let ref0 = decode_ref_idx(
+            let ref0 = decode_ref_idx_list(
                 cabac,
                 st,
                 mb_ctx,
+                0,
                 num_ref_idx_l0_active_minus1,
                 mb_x,
                 mb_y,
                 0,
                 0,
             )?;
-            mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 2, 4, (0, 0), ref0 as i8);
-            let ref1 = decode_ref_idx(
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 2, 4, (0, 0), ref0 as i8);
+            let ref1 = decode_ref_idx_list(
                 cabac,
                 st,
                 mb_ctx,
+                0,
                 num_ref_idx_l0_active_minus1,
                 mb_x,
                 mb_y,
                 2,
                 0,
             )?;
-            let r0_frame = resolve_ref_l0(dpb, ref0)?;
-            let r1_frame = resolve_ref_l0(dpb, ref1)?;
+            let r0_frame = get_ref_frame(ref_l0_list, ref0, "L0")?;
+            let r1_frame = get_ref_frame(ref_l0_list, ref1, "L0")?;
 
             let (mvp0_x, mvp0_y) = mb_ctx.predict_mv_8x16(mb_x, mb_y, 0, ref0 as i8);
-            let (dx0, ax0) = decode_mvd(cabac, st, mb_x, mb_y, 0, 0, 0)?;
-            let (dy0, ay0) = decode_mvd(cabac, st, mb_x, mb_y, 0, 0, 1)?;
+            let (dx0, ax0) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 0, 0)?;
+            let (dy0, ay0) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 0, 0, 1)?;
             let mv0 = (mvp0_x + dx0, mvp0_y + dy0);
-            mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 2, 4, mv0, ref0 as i8);
-            st.set_rect_mvd(mb_idx, 0, 0, 2, 4, ax0, ay0);
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 2, 4, mv0, ref0 as i8);
+            st.set_rect_mvd_list(0, mb_idx, 0, 0, 2, 4, ax0, ay0);
 
             let (mvp1_x, mvp1_y) = mb_ctx.predict_mv_8x16(mb_x, mb_y, 1, ref1 as i8);
-            let (dx1, ax1) = decode_mvd(cabac, st, mb_x, mb_y, 2, 0, 0)?;
-            let (dy1, ay1) = decode_mvd(cabac, st, mb_x, mb_y, 2, 0, 1)?;
+            let (dx1, ax1) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 2, 0, 0)?;
+            let (dy1, ay1) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, 2, 0, 1)?;
             let mv1 = (mvp1_x + dx1, mvp1_y + dy1);
-            mb_ctx.set_rect_mv(mb_x, mb_y, 2, 0, 2, 4, mv1, ref1 as i8);
-            st.set_rect_mvd(mb_idx, 2, 0, 2, 4, ax1, ay1);
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 2, 0, 2, 4, mv1, ref1 as i8);
+            st.set_rect_mvd_list(0, mb_idx, 2, 0, 2, 4, ax1, ay1);
 
             copy_mc_rect(r0_frame, frame, mb_x * 16, mb_y * 16, 8, 16, mv0.0, mv0.1);
             copy_mc_rect(
@@ -699,7 +1687,7 @@ fn decode_cabac_inter_mb(
             decode_cabac_p8x8(
                 cabac,
                 st,
-                dpb,
+                ref_l0_list,
                 num_ref_idx_l0_active_minus1,
                 frame,
                 mb_ctx,
@@ -710,6 +1698,18 @@ fn decode_cabac_inter_mb(
         }
     }
 
+    decode_cabac_inter_residual(cabac, st, frame, mb_ctx, mb_idx, mb_x, mb_y)
+}
+
+fn decode_cabac_inter_residual(
+    cabac: &mut CabacDecoder<'_>,
+    st: &mut CabacMbState,
+    frame: &mut VideoFrame,
+    mb_ctx: &mut MacroblockContext,
+    mb_idx: usize,
+    mb_x: usize,
+    mb_y: usize,
+) -> Result<()> {
     let (cbp_luma, cbp_chroma) = decode_cbp(cabac, st, mb_x, mb_y)?;
     st.cbp_luma[mb_idx] = cbp_luma;
     st.cbp_chroma[mb_idx] = cbp_chroma;
@@ -756,7 +1756,7 @@ fn decode_cabac_inter_mb(
 fn decode_cabac_p8x8(
     cabac: &mut CabacDecoder<'_>,
     st: &mut CabacMbState,
-    dpb: &DecodedPictureBuffer,
+    ref_l0_list: &[ReferenceFrame],
     num_ref_idx_l0_active_minus1: u32,
     frame: &mut VideoFrame,
     mb_ctx: &mut MacroblockContext,
@@ -782,10 +1782,11 @@ fn decode_cabac_p8x8(
         for (sub_idx, slot) in ref_idxs.iter_mut().enumerate() {
             let bx = (sub_idx % 2) * 2;
             let by = (sub_idx / 2) * 2;
-            let r = decode_ref_idx(
+            let r = decode_ref_idx_list(
                 cabac,
                 st,
                 mb_ctx,
+                0,
                 num_ref_idx_l0_active_minus1,
                 mb_x,
                 mb_y,
@@ -793,14 +1794,14 @@ fn decode_cabac_p8x8(
                 by,
             )?;
             *slot = r;
-            mb_ctx.set_rect_mv(mb_x, mb_y, bx, by, 2, 2, (0, 0), r as i8);
+            mb_ctx.set_rect_mv_list(0, mb_x, mb_y, bx, by, 2, 2, (0, 0), r as i8);
         }
     }
 
     for (sub_idx, &sub_t) in sub_types.iter().enumerate() {
         let ref_idx = ref_idxs[sub_idx];
         let ref_i8 = ref_idx as i8;
-        let ref_l0 = resolve_ref_l0(dpb, ref_idx)?;
+        let ref_l0 = get_ref_frame(ref_l0_list, ref_idx, "L0")?;
         let bx = (sub_idx % 2) * 2;
         let by = (sub_idx / 2) * 2;
         let sx = mb_x * 16 + bx * 4;
@@ -808,32 +1809,32 @@ fn decode_cabac_p8x8(
         match sub_t {
             0 => {
                 let (mvp_x, mvp_y) = mb_ctx.predict_mv_4x4(mb_x, mb_y, bx, by, 2, ref_i8);
-                let (dx, ax) = decode_mvd(cabac, st, mb_x, mb_y, bx, by, 0)?;
-                let (dy, ay) = decode_mvd(cabac, st, mb_x, mb_y, bx, by, 1)?;
+                let (dx, ax) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx, by, 0)?;
+                let (dy, ay) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx, by, 1)?;
                 let mv = (mvp_x + dx, mvp_y + dy);
-                mb_ctx.set_rect_mv(mb_x, mb_y, bx, by, 2, 2, mv, ref_i8);
-                st.set_rect_mvd(mb_idx, bx, by, 2, 2, ax, ay);
+                mb_ctx.set_rect_mv_list(0, mb_x, mb_y, bx, by, 2, 2, mv, ref_i8);
+                st.set_rect_mvd_list(0, mb_idx, bx, by, 2, 2, ax, ay);
                 copy_mc_rect(ref_l0, frame, sx, sy, 8, 8, mv.0, mv.1);
             }
             1 => {
                 for (p, dy_px) in [0, 4].into_iter().enumerate() {
                     let (mvp_x, mvp_y) = mb_ctx.predict_mv_4x4(mb_x, mb_y, bx, by + p, 2, ref_i8);
-                    let (dx, ax) = decode_mvd(cabac, st, mb_x, mb_y, bx, by + p, 0)?;
-                    let (dy, ay) = decode_mvd(cabac, st, mb_x, mb_y, bx, by + p, 1)?;
+                    let (dx, ax) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx, by + p, 0)?;
+                    let (dy, ay) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx, by + p, 1)?;
                     let mv = (mvp_x + dx, mvp_y + dy);
-                    mb_ctx.set_rect_mv(mb_x, mb_y, bx, by + p, 2, 1, mv, ref_i8);
-                    st.set_rect_mvd(mb_idx, bx, by + p, 2, 1, ax, ay);
+                    mb_ctx.set_rect_mv_list(0, mb_x, mb_y, bx, by + p, 2, 1, mv, ref_i8);
+                    st.set_rect_mvd_list(0, mb_idx, bx, by + p, 2, 1, ax, ay);
                     copy_mc_rect(ref_l0, frame, sx, sy + dy_px, 8, 4, mv.0, mv.1);
                 }
             }
             2 => {
                 for (p, dx_px) in [0, 4].into_iter().enumerate() {
                     let (mvp_x, mvp_y) = mb_ctx.predict_mv_4x4(mb_x, mb_y, bx + p, by, 1, ref_i8);
-                    let (dx, ax) = decode_mvd(cabac, st, mb_x, mb_y, bx + p, by, 0)?;
-                    let (dy, ay) = decode_mvd(cabac, st, mb_x, mb_y, bx + p, by, 1)?;
+                    let (dx, ax) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx + p, by, 0)?;
+                    let (dy, ay) = decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx + p, by, 1)?;
                     let mv = (mvp_x + dx, mvp_y + dy);
-                    mb_ctx.set_rect_mv(mb_x, mb_y, bx + p, by, 1, 2, mv, ref_i8);
-                    st.set_rect_mvd(mb_idx, bx + p, by, 1, 2, ax, ay);
+                    mb_ctx.set_rect_mv_list(0, mb_x, mb_y, bx + p, by, 1, 2, mv, ref_i8);
+                    st.set_rect_mvd_list(0, mb_idx, bx + p, by, 1, 2, ax, ay);
                     copy_mc_rect(ref_l0, frame, sx + dx_px, sy, 4, 8, mv.0, mv.1);
                 }
             }
@@ -842,11 +1843,13 @@ fn decode_cabac_p8x8(
                     for (px, dx_px) in [0, 4].into_iter().enumerate() {
                         let (mvp_x, mvp_y) =
                             mb_ctx.predict_mv_4x4(mb_x, mb_y, bx + px, by + py, 1, ref_i8);
-                        let (dx, ax) = decode_mvd(cabac, st, mb_x, mb_y, bx + px, by + py, 0)?;
-                        let (dy, ay) = decode_mvd(cabac, st, mb_x, mb_y, bx + px, by + py, 1)?;
+                        let (dx, ax) =
+                            decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx + px, by + py, 0)?;
+                        let (dy, ay) =
+                            decode_mvd_list(cabac, st, 0, mb_x, mb_y, bx + px, by + py, 1)?;
                         let mv = (mvp_x + dx, mvp_y + dy);
-                        mb_ctx.set_rect_mv(mb_x, mb_y, bx + px, by + py, 1, 1, mv, ref_i8);
-                        st.set_rect_mvd(mb_idx, bx + px, by + py, 1, 1, ax, ay);
+                        mb_ctx.set_rect_mv_list(0, mb_x, mb_y, bx + px, by + py, 1, 1, mv, ref_i8);
+                        st.set_rect_mvd_list(0, mb_idx, bx + px, by + py, 1, 1, ax, ay);
                         copy_mc_rect(ref_l0, frame, sx + dx_px, sy + dy_px, 4, 4, mv.0, mv.1);
                     }
                 }
@@ -857,27 +1860,36 @@ fn decode_cabac_p8x8(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_ref_idx(
+fn decode_ref_idx_list(
     cabac: &mut CabacDecoder<'_>,
     st: &mut CabacMbState,
     mb_ctx: &MacroblockContext,
-    num_ref_idx_l0_active_minus1: u32,
+    list: usize,
+    num_ref_idx_active_minus1: u32,
     mb_x: usize,
     mb_y: usize,
     bx: usize,
     by: usize,
 ) -> Result<u32> {
-    if num_ref_idx_l0_active_minus1 == 0 {
+    if num_ref_idx_active_minus1 == 0 {
         return Ok(0);
     }
     let x4 = (mb_x * 4 + bx) as isize;
     let y4 = (mb_y * 4 + by) as isize;
-    let a = mb_ctx
-        .ref_at_4x4(x4 - 1, y4)
-        .map_or(0, |r| usize::from(r > 0));
-    let b = mb_ctx
-        .ref_at_4x4(x4, y4 - 1)
-        .map_or(0, |r| usize::from(r > 0));
+    let a = if st.is_direct_at_4x4(x4 - 1, y4) {
+        0
+    } else {
+        mb_ctx
+            .ref_at_4x4_list(list, x4 - 1, y4)
+            .map_or(0, |r| usize::from(r > 0))
+    };
+    let b = if st.is_direct_at_4x4(x4, y4 - 1) {
+        0
+    } else {
+        mb_ctx
+            .ref_at_4x4_list(list, x4, y4 - 1)
+            .map_or(0, |r| usize::from(r > 0))
+    };
     if cabac.decode_decision(&mut st.ctxs[54 + a + 2 * b])? == 0 {
         return Ok(0);
     }
@@ -889,17 +1901,17 @@ fn decode_ref_idx(
     while cabac.decode_decision(&mut st.ctxs[59])? != 0 {
         val += 1;
         if val > 32 {
-            return Err(MediaError::InvalidData(
-                "CABAC ref_idx_l0 overflow".to_owned(),
-            ));
+            return Err(MediaError::InvalidData("CABAC ref_idx overflow".to_owned()));
         }
     }
     Ok(val)
 }
 
-fn decode_mvd(
+#[allow(clippy::too_many_arguments)]
+fn decode_mvd_list(
     cabac: &mut CabacDecoder<'_>,
     st: &mut CabacMbState,
+    list: usize,
     mb_x: usize,
     mb_y: usize,
     bx: usize,
@@ -908,7 +1920,8 @@ fn decode_mvd(
 ) -> Result<(i32, u16)> {
     let x4 = (mb_x * 4 + bx) as isize;
     let y4 = (mb_y * 4 + by) as isize;
-    let sum = st.neighbor_mvd(x4 - 1, y4, comp) + st.neighbor_mvd(x4, y4 - 1, comp);
+    let sum =
+        st.neighbor_mvd_list(list, x4 - 1, y4, comp) + st.neighbor_mvd_list(list, x4, y4 - 1, comp);
     let inc0 = if sum < 3 {
         0
     } else if sum <= 32 {
