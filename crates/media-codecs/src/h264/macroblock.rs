@@ -70,8 +70,10 @@ pub struct MacroblockContext {
     mv_grid: [Vec<[(i32, i32); 16]>; 2],
     /// Per-4x4-block L0/L1 reference index (`-1` = intra / unavailable).
     ref_grid: [Vec<[i8; 16]>; 2],
-    /// `chroma_qp_index_offset` from active PPS.
+    /// `chroma_qp_index_offset` from active PPS (Cb plane).
     pub chroma_qp_index_offset: i32,
+    /// `second_chroma_qp_index_offset` from active High Profile PPS (Cr plane).
+    pub second_chroma_qp_index_offset: i32,
     pub(crate) qp: i32,
 }
 
@@ -92,15 +94,25 @@ impl MacroblockContext {
             mv_grid: [vec![[(0, 0); 16]; total], vec![[(0, 0); 16]; total]],
             ref_grid: [vec![[-1_i8; 16]; total], vec![[-1_i8; 16]; total]],
             chroma_qp_index_offset: 0,
+            second_chroma_qp_index_offset: 0,
             qp: init_qp,
         }
     }
 
     pub(crate) fn chroma_qp(&self, qp_y: u8) -> u8 {
+        self.chroma_qp_for_plane(qp_y, 0)
+    }
+
+    pub(crate) fn chroma_qp_for_plane(&self, qp_y: u8, plane: usize) -> u8 {
         const CHROMA_QP_TABLE: [u8; 22] = [
             29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
         ];
-        let q_pi = (i32::from(qp_y) + self.chroma_qp_index_offset).clamp(0, 51);
+        let offset = if plane == 0 {
+            self.chroma_qp_index_offset
+        } else {
+            self.second_chroma_qp_index_offset
+        };
+        let q_pi = (i32::from(qp_y) + offset).clamp(0, 51);
         if q_pi < 30 {
             q_pi as u8
         } else {
@@ -856,6 +868,205 @@ pub(crate) fn copy_mc_rect_bi(
     }
 }
 
+fn apply_explicit_uni_weight(sample: u8, weight: i32, offset: i32, denom: u8) -> u8 {
+    let val = if denom >= 1 {
+        ((weight * i32::from(sample) + (1 << (denom - 1))) >> denom) + offset
+    } else {
+        weight * i32::from(sample) + offset
+    };
+    val.clamp(0, 255) as u8
+}
+
+fn apply_explicit_bi_weight(p0: u8, p1: u8, w0: i32, w1: i32, o0: i32, o1: i32, denom: u8) -> u8 {
+    let shift = denom + 1;
+    let val =
+        ((w0 * i32::from(p0) + w1 * i32::from(p1) + (1 << denom)) >> shift) + ((o0 + o1 + 1) >> 1);
+    val.clamp(0, 255) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_mc_rect_weighted(
+    src: &VideoFrame,
+    dst: &mut VideoFrame,
+    dst_x: usize,
+    dst_y: usize,
+    bw: usize,
+    bh: usize,
+    mv_x: i32,
+    mv_y: i32,
+    w: &crate::h264::slice::RefWeight,
+    luma_denom: u8,
+    chroma_denom: u8,
+) {
+    let mut y_pred = vec![0_u8; bw * bh];
+    crate::h264::inter::mc_luma_block(
+        src,
+        dst_x as isize,
+        dst_y as isize,
+        bw,
+        bh,
+        mv_x,
+        mv_y,
+        &mut y_pred,
+    );
+    let y_plane = &mut dst.buffer.planes_mut()[0];
+    let y_stride = y_plane.stride();
+    let y_data = y_plane.data_mut();
+    for r in 0..bh {
+        let row = (dst_y + r) * y_stride + dst_x;
+        for c in 0..bw {
+            y_data[row + c] = apply_explicit_uni_weight(
+                y_pred[r * bw + c],
+                w.luma_weight,
+                w.luma_offset,
+                luma_denom,
+            );
+        }
+    }
+
+    let cw = bw / 2;
+    let ch = bh / 2;
+    let cx = dst_x / 2;
+    let cy = dst_y / 2;
+    for plane_idx in [1_usize, 2] {
+        let mut c_pred = vec![0_u8; cw * ch];
+        crate::h264::inter::mc_chroma_block(
+            src,
+            plane_idx,
+            cx as isize,
+            cy as isize,
+            cw,
+            ch,
+            mv_x,
+            mv_y,
+            &mut c_pred,
+        );
+        let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
+        let c_stride = c_plane.stride();
+        let c_data = c_plane.data_mut();
+        let comp = plane_idx - 1;
+        for r in 0..ch {
+            let row = (cy + r) * c_stride + cx;
+            for col in 0..cw {
+                c_data[row + col] = apply_explicit_uni_weight(
+                    c_pred[r * cw + col],
+                    w.chroma_weight[comp],
+                    w.chroma_offset[comp],
+                    chroma_denom,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_mc_rect_bi_explicit(
+    ref0: &VideoFrame,
+    ref1: &VideoFrame,
+    dst: &mut VideoFrame,
+    dst_x: usize,
+    dst_y: usize,
+    bw: usize,
+    bh: usize,
+    mv0: (i32, i32),
+    mv1: (i32, i32),
+    w0: &crate::h264::slice::RefWeight,
+    w1: &crate::h264::slice::RefWeight,
+    luma_denom: u8,
+    chroma_denom: u8,
+) {
+    let mut y0 = vec![0_u8; bw * bh];
+    let mut y1 = vec![0_u8; bw * bh];
+    crate::h264::inter::mc_luma_block(
+        ref0,
+        dst_x as isize,
+        dst_y as isize,
+        bw,
+        bh,
+        mv0.0,
+        mv0.1,
+        &mut y0,
+    );
+    crate::h264::inter::mc_luma_block(
+        ref1,
+        dst_x as isize,
+        dst_y as isize,
+        bw,
+        bh,
+        mv1.0,
+        mv1.1,
+        &mut y1,
+    );
+    let y_plane = &mut dst.buffer.planes_mut()[0];
+    let y_stride = y_plane.stride();
+    let y_data = y_plane.data_mut();
+    for r in 0..bh {
+        let row = (dst_y + r) * y_stride + dst_x;
+        for c in 0..bw {
+            let k = r * bw + c;
+            y_data[row + c] = apply_explicit_bi_weight(
+                y0[k],
+                y1[k],
+                w0.luma_weight,
+                w1.luma_weight,
+                w0.luma_offset,
+                w1.luma_offset,
+                luma_denom,
+            );
+        }
+    }
+
+    let cw = bw / 2;
+    let ch = bh / 2;
+    let cx = dst_x / 2;
+    let cy = dst_y / 2;
+    for plane_idx in [1_usize, 2] {
+        let mut c0 = vec![0_u8; cw * ch];
+        let mut c1 = vec![0_u8; cw * ch];
+        crate::h264::inter::mc_chroma_block(
+            ref0,
+            plane_idx,
+            cx as isize,
+            cy as isize,
+            cw,
+            ch,
+            mv0.0,
+            mv0.1,
+            &mut c0,
+        );
+        crate::h264::inter::mc_chroma_block(
+            ref1,
+            plane_idx,
+            cx as isize,
+            cy as isize,
+            cw,
+            ch,
+            mv1.0,
+            mv1.1,
+            &mut c1,
+        );
+        let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
+        let c_stride = c_plane.stride();
+        let c_data = c_plane.data_mut();
+        let comp = plane_idx - 1;
+        for r in 0..ch {
+            let row = (cy + r) * c_stride + cx;
+            for col in 0..cw {
+                let k = r * cw + col;
+                c_data[row + col] = apply_explicit_bi_weight(
+                    c0[k],
+                    c1[k],
+                    w0.chroma_weight[comp],
+                    w1.chroma_weight[comp],
+                    w0.chroma_offset[comp],
+                    w1.chroma_offset[comp],
+                    chroma_denom,
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn copy_mc_16x16(
     ref_frame: &VideoFrame,
     dst: &mut VideoFrame,
@@ -1510,4 +1721,67 @@ pub(crate) fn write_ipcm_mb(frame: &mut VideoFrame, mb_x: usize, mb_y: usize, ra
         let dst = (mb_y * 8 + row) * v_stride + mb_x * 8;
         v_data[dst..dst + 8].copy_from_slice(&raw[320 + row * 8..320 + (row + 1) * 8]);
     }
+}
+
+pub(crate) type EightByEightNeighbors = (
+    Option<[u8; 8]>,
+    Option<[u8; 8]>,
+    Option<[u8; 8]>,
+    Option<u8>,
+);
+
+pub(crate) fn read_8x8_neighbors(
+    frame: &VideoFrame,
+    mb_w: usize,
+    mb_x: usize,
+    mb_y: usize,
+    quad_idx: usize,
+) -> EightByEightNeighbors {
+    let x0 = mb_x * 16 + (quad_idx % 2) * 8;
+    let y0 = mb_y * 16 + (quad_idx / 2) * 8;
+    let plane = &frame.buffer.planes()[0];
+    let stride = plane.stride();
+    let data = plane.data();
+
+    let top = if y0 > 0 {
+        let mut buf = [0_u8; 8];
+        let start = (y0 - 1) * stride + x0;
+        buf.copy_from_slice(&data[start..start + 8]);
+        Some(buf)
+    } else {
+        None
+    };
+
+    let tr_avail = match quad_idx {
+        0 => mb_y > 0,
+        1 => mb_y > 0 && mb_x + 1 < mb_w,
+        2 => true,
+        _ => false,
+    };
+    let top_right = if tr_avail && y0 > 0 && x0 + 16 <= mb_w * 16 {
+        let mut buf = [0_u8; 8];
+        let start = (y0 - 1) * stride + x0 + 8;
+        buf.copy_from_slice(&data[start..start + 8]);
+        Some(buf)
+    } else {
+        None
+    };
+
+    let left = if x0 > 0 {
+        let mut buf = [0_u8; 8];
+        for (r, slot) in buf.iter_mut().enumerate() {
+            *slot = data[(y0 + r) * stride + (x0 - 1)];
+        }
+        Some(buf)
+    } else {
+        None
+    };
+
+    let tl = if x0 > 0 && y0 > 0 {
+        Some(data[(y0 - 1) * stride + (x0 - 1)])
+    } else {
+        None
+    };
+
+    (top, top_right, left, tl)
 }

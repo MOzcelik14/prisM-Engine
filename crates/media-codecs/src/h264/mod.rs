@@ -24,8 +24,9 @@ pub use decoder::{H264Decoder, register_builtin_decoders};
 pub use dpb::{DecodedPictureBuffer, ReferenceFrame};
 pub use inter::{mc_chroma_block, mc_luma_block};
 pub use intra::{
-    Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors, IntraChromaMode,
-    predict_intra_4x4, predict_intra_8x8_chroma, predict_intra_16x16,
+    Intra4x4Mode, Intra4x4Neighbors, Intra8x8Neighbors, Intra16x16Mode, Intra16x16Neighbors,
+    IntraChromaMode, predict_intra_4x4, predict_intra_8x8, predict_intra_8x8_chroma,
+    predict_intra_16x16,
 };
 pub use nal::{
     AvccConfig, NalUnitHeader, NalUnitType, remove_emulation_prevention_bytes, split_annex_b_nalus,
@@ -34,4 +35,6 @@ pub use nal::{
 pub use pps::PictureParameterSet;
 pub use slice::{SliceHeader, SliceType};
 pub use sps::SequenceParameterSet;
-pub use transform::{dequant_4x4, hadamard_2x2, hadamard_4x4, idct_4x4};
+pub use transform::{
+    ZIGZAG_8X8, dequant_4x4, dequant_8x8, hadamard_2x2, hadamard_4x4, idct_4x4, idct_8x8,
+};

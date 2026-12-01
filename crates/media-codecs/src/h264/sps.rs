@@ -233,7 +233,7 @@ fn parse_poc_fields(br: &mut BitReader<'_>) -> Result<(u32, u32)> {
     Ok((pic_order_cnt_type, log2_max_pic_order_cnt_lsb_minus4))
 }
 
-fn skip_scaling_list(br: &mut BitReader<'_>, size: usize) -> Result<()> {
+pub(crate) fn skip_scaling_list(br: &mut BitReader<'_>, size: usize) -> Result<()> {
     let mut last_scale = 8_i32;
     let mut next_scale = 8_i32;
     for _ in 0..size {

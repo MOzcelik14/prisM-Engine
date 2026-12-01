@@ -1,9 +1,10 @@
 //! Integration tests for H.264 transforms, intra prediction, CAVLC, and `H264Decoder`.
 
 use media_codecs::h264::{
-    DecodedPictureBuffer, Intra4x4Mode, Intra4x4Neighbors, Intra16x16Mode, Intra16x16Neighbors,
-    IntraChromaMode, deblock_frame, decode_cavlc_block, dequant_4x4, hadamard_2x2, hadamard_4x4,
-    idct_4x4, mc_chroma_block, mc_luma_block, predict_intra_4x4, predict_intra_8x8_chroma,
+    DecodedPictureBuffer, Intra4x4Mode, Intra4x4Neighbors, Intra8x8Neighbors, Intra16x16Mode,
+    Intra16x16Neighbors, IntraChromaMode, ZIGZAG_8X8, deblock_frame, decode_cavlc_block,
+    dequant_4x4, dequant_8x8, hadamard_2x2, hadamard_4x4, idct_4x4, idct_8x8, mc_chroma_block,
+    mc_luma_block, predict_intra_4x4, predict_intra_8x8, predict_intra_8x8_chroma,
     predict_intra_16x16, register_builtin_decoders,
 };
 use media_codecs::{CodecRegistry, DecodedFrame};
@@ -72,6 +73,75 @@ fn intra_prediction_modes() {
         &mut out_c,
     );
     assert!(out_c.iter().all(|&v| v == 42));
+}
+
+#[test]
+fn high_profile_8x8_transforms_and_intra() {
+    assert_eq!(ZIGZAG_8X8[0], 0);
+    assert_eq!(ZIGZAG_8X8[63], 63);
+    let mut seen = [false; 64];
+    for &idx in &ZIGZAG_8X8 {
+        seen[idx] = true;
+    }
+    assert!(seen.iter().all(|&v| v));
+
+    let mut q0 = [0i32; 64];
+    q0[0] = 1;
+    dequant_8x8(&mut q0, 0);
+    assert_eq!(q0[0], 5);
+
+    let mut q36 = [0i32; 64];
+    q36[0] = 1;
+    dequant_8x8(&mut q36, 36);
+    assert_eq!(q36[0], 320);
+
+    let mut dc_in = [0i32; 64];
+    dc_in[0] = 32;
+    let mut idct_out = [0i32; 64];
+    idct_8x8(&dc_in, &mut idct_out);
+    assert!(idct_out.iter().all(|&v| v == 1));
+
+    let mut out = [0u8; 64];
+    let dc_none = Intra8x8Neighbors {
+        top: None,
+        top_right: None,
+        left: None,
+        top_left: None,
+    };
+    predict_intra_8x8(Intra4x4Mode::Dc, &dc_none, &mut out);
+    assert!(out.iter().all(|&v| v == 128));
+
+    let top_100 = [100u8; 8];
+    let nbr_v = Intra8x8Neighbors {
+        top: Some(&top_100),
+        top_right: None,
+        left: None,
+        top_left: Some(100),
+    };
+    predict_intra_8x8(Intra4x4Mode::Vertical, &nbr_v, &mut out);
+    assert!(out.iter().all(|&v| v == 100));
+
+    let left_40 = [40u8; 8];
+    let nbr_h = Intra8x8Neighbors {
+        top: None,
+        top_right: None,
+        left: Some(&left_40),
+        top_left: Some(40),
+    };
+    predict_intra_8x8(Intra4x4Mode::Horizontal, &nbr_h, &mut out);
+    assert!(out.iter().all(|&v| v == 40));
+
+    let top_20 = [20u8; 8];
+    let tr_60 = [60u8; 8];
+    let nbr_ddl = Intra8x8Neighbors {
+        top: Some(&top_20),
+        top_right: Some(&tr_60),
+        left: None,
+        top_left: Some(20),
+    };
+    predict_intra_8x8(Intra4x4Mode::DiagonalDownLeft, &nbr_ddl, &mut out);
+    assert_eq!(out[0], 20);
+    assert_eq!(out[63], 60);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use media_core::{MediaError, Result};
 use media_io::BitReader;
 
 use crate::h264::nal::remove_emulation_prevention_bytes;
+use crate::h264::sps::skip_scaling_list;
 
 /// Parsed H.264 Picture Parameter Set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,10 @@ pub struct PictureParameterSet {
     pub constrained_intra_pred_flag: bool,
     /// `redundant_pic_cnt_present_flag`.
     pub redundant_pic_cnt_present_flag: bool,
+    /// High Profile `transform_8x8_mode_flag` (`false` when absent).
+    pub transform_8x8_mode_flag: bool,
+    /// High Profile `second_chroma_qp_index_offset` (defaults to `chroma_qp_index_offset`).
+    pub second_chroma_qp_index_offset: i32,
 }
 
 impl PictureParameterSet {
@@ -80,6 +85,24 @@ impl PictureParameterSet {
         let constrained_intra_pred_flag = br.read_bit()?;
         let redundant_pic_cnt_present_flag = br.read_bit()?;
 
+        let (transform_8x8_mode_flag, second_chroma_qp_index_offset) =
+            if more_rbsp_data(&rbsp, br.bits_remaining()) {
+                let transform_8x8 = br.read_bit()?;
+                if br.read_bit()? {
+                    let count = 6 + if transform_8x8 { 2 } else { 0 };
+                    for idx in 0..count {
+                        if br.read_bit()? {
+                            let size = if idx < 6 { 16 } else { 64 };
+                            skip_scaling_list(&mut br, size)?;
+                        }
+                    }
+                }
+                let second_chroma = br.read_se()?;
+                (transform_8x8, second_chroma)
+            } else {
+                (false, chroma_qp_index_offset)
+            };
+
         Ok(Self {
             id,
             sps_id,
@@ -96,6 +119,21 @@ impl PictureParameterSet {
             deblocking_filter_control_present_flag,
             constrained_intra_pred_flag,
             redundant_pic_cnt_present_flag,
+            transform_8x8_mode_flag,
+            second_chroma_qp_index_offset,
         })
     }
+}
+
+fn more_rbsp_data(rbsp: &[u8], bits_remaining: usize) -> bool {
+    let total_bits = rbsp.len() * 8;
+    if bits_remaining == 0 || bits_remaining > total_bits {
+        return false;
+    }
+    let Some(last_nz) = rbsp.iter().rposition(|&b| b != 0) else {
+        return false;
+    };
+    let bit_pos = total_bits - bits_remaining;
+    let stop_bit_pos = last_nz * 8 + (7 - rbsp[last_nz].trailing_zeros() as usize);
+    bit_pos < stop_bit_pos
 }

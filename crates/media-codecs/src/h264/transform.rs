@@ -125,3 +125,142 @@ pub fn hadamard_2x2(dc: &[i32; 4]) -> [i32; 4] {
     let s3 = dc[1] - dc[3];
     [s0 + s2, s0 - s2, s1 + s3, s1 - s3]
 }
+
+/// ITU-T H.264 Table 8-15 8x8 frame zig-zag scan order (`0..64` -> row-major index `r * 8 + c`).
+pub const ZIGZAG_8X8: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// ITU-T H.264 Table 8-14 `v8x8` base scaling matrix (`qp % 6`, indexed `[qp_rem][row % 4][col % 4]`).
+const LEVEL_SCALE_8X8_V: [[[i32; 4]; 4]; 6] = [
+    [
+        [20, 19, 25, 19],
+        [19, 18, 24, 18],
+        [25, 24, 32, 24],
+        [19, 18, 24, 18],
+    ],
+    [
+        [22, 21, 28, 21],
+        [21, 19, 26, 19],
+        [28, 26, 35, 26],
+        [21, 19, 26, 19],
+    ],
+    [
+        [26, 24, 33, 24],
+        [24, 23, 31, 23],
+        [33, 31, 42, 31],
+        [24, 23, 31, 23],
+    ],
+    [
+        [28, 26, 35, 26],
+        [26, 25, 33, 25],
+        [35, 33, 45, 33],
+        [26, 25, 33, 25],
+    ],
+    [
+        [32, 30, 40, 30],
+        [30, 28, 38, 28],
+        [40, 38, 51, 38],
+        [30, 28, 38, 28],
+    ],
+    [
+        [36, 34, 46, 34],
+        [34, 32, 43, 32],
+        [46, 43, 58, 43],
+        [34, 32, 43, 32],
+    ],
+];
+
+/// Performs inverse quantization on an 8x8 luma residual block in-place (ITU-T H.264 §8.5.9).
+///
+/// Uses default flat `weightScale8x8 = 16` scaling matrix.
+pub fn dequant_8x8(coeffs: &mut [i32; 64], qp: u8) {
+    let qp_clamped = qp.min(51);
+    let qp_per = usize::from(qp_clamped / 6);
+    let qp_rem = usize::from(qp_clamped % 6);
+
+    for (idx, coeff) in coeffs.iter_mut().enumerate() {
+        let r = (idx / 8) % 4;
+        let c = (idx % 8) % 4;
+        let level_scale = LEVEL_SCALE_8X8_V[qp_rem][r][c] * 16;
+        if qp_per >= 6 {
+            *coeff = (*coeff * level_scale) << (qp_per - 6);
+        } else {
+            let down = 6 - qp_per;
+            *coeff = (*coeff * level_scale + (1 << (down - 1))) >> down;
+        }
+    }
+}
+
+/// Performs the exact ITU-T H.264 §8.5.12.2 8x8 inverse integer transform.
+///
+/// Input `coeffs` is in row-major order; `out` receives the spatial residual
+/// values normalized by `(val + 32) >> 6`.
+pub fn idct_8x8(coeffs: &[i32; 64], out: &mut [i32; 64]) {
+    let mut tmp = [0_i32; 64];
+
+    for row in 0..8 {
+        let base = row * 8;
+        let e0 = coeffs[base] + coeffs[base + 4];
+        let e1 = coeffs[base] - coeffs[base + 4];
+        let e2 = coeffs[base + 6] - (coeffs[base + 2] >> 1);
+        let e3 = coeffs[base + 2] + (coeffs[base + 6] >> 1);
+
+        let g0 = e0 + e3;
+        let g2 = e1 - e2;
+        let g4 = e1 + e2;
+        let g6 = e0 - e3;
+
+        let f0 = -coeffs[base + 3] + coeffs[base + 5] - coeffs[base + 7] - (coeffs[base + 7] >> 1);
+        let f1 = coeffs[base + 1] + coeffs[base + 7] - coeffs[base + 3] - (coeffs[base + 3] >> 1);
+        let f2 = -coeffs[base + 1] + coeffs[base + 7] + coeffs[base + 5] + (coeffs[base + 5] >> 1);
+        let f3 = coeffs[base + 3] + coeffs[base + 5] + coeffs[base + 1] + (coeffs[base + 1] >> 1);
+
+        let g1 = f0 + (f3 >> 2);
+        let g3 = f1 + (f2 >> 2);
+        let g5 = f2 - (f1 >> 2);
+        let g7 = f3 - (f0 >> 2);
+
+        tmp[base] = g0 + g7;
+        tmp[base + 1] = g2 - g5;
+        tmp[base + 2] = g4 + g3;
+        tmp[base + 3] = g6 + g1;
+        tmp[base + 4] = g6 - g1;
+        tmp[base + 5] = g4 - g3;
+        tmp[base + 6] = g2 + g5;
+        tmp[base + 7] = g0 - g7;
+    }
+
+    for col in 0..8 {
+        let e0 = tmp[col] + tmp[4 * 8 + col];
+        let e1 = tmp[col] - tmp[4 * 8 + col];
+        let e2 = tmp[6 * 8 + col] - (tmp[2 * 8 + col] >> 1);
+        let e3 = tmp[2 * 8 + col] + (tmp[6 * 8 + col] >> 1);
+
+        let g0 = e0 + e3;
+        let g2 = e1 - e2;
+        let g4 = e1 + e2;
+        let g6 = e0 - e3;
+
+        let f0 = -tmp[3 * 8 + col] + tmp[5 * 8 + col] - tmp[7 * 8 + col] - (tmp[7 * 8 + col] >> 1);
+        let f1 = tmp[8 + col] + tmp[7 * 8 + col] - tmp[3 * 8 + col] - (tmp[3 * 8 + col] >> 1);
+        let f2 = -tmp[8 + col] + tmp[7 * 8 + col] + tmp[5 * 8 + col] + (tmp[5 * 8 + col] >> 1);
+        let f3 = tmp[3 * 8 + col] + tmp[5 * 8 + col] + tmp[8 + col] + (tmp[8 + col] >> 1);
+
+        let g1 = f0 + (f3 >> 2);
+        let g3 = f1 + (f2 >> 2);
+        let g5 = f2 - (f1 >> 2);
+        let g7 = f3 - (f0 >> 2);
+
+        out[col] = (g0 + g7 + 32) >> 6;
+        out[8 + col] = (g2 - g5 + 32) >> 6;
+        out[2 * 8 + col] = (g4 + g3 + 32) >> 6;
+        out[3 * 8 + col] = (g6 + g1 + 32) >> 6;
+        out[4 * 8 + col] = (g6 - g1 + 32) >> 6;
+        out[5 * 8 + col] = (g4 - g3 + 32) >> 6;
+        out[6 * 8 + col] = (g2 + g5 + 32) >> 6;
+        out[7 * 8 + col] = (g0 - g7 + 32) >> 6;
+    }
+}

@@ -36,6 +36,32 @@ impl SliceType {
     }
 }
 
+/// Explicit prediction weight parameters for a single reference index (ITU-T H.264 §7.3.3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefWeight {
+    /// Luma weighting multiplier (`1 << luma_log2_weight_denom` when default).
+    pub luma_weight: i32,
+    /// Luma additive offset (`0` when default).
+    pub luma_offset: i32,
+    /// Chroma weighting multipliers `[Cb, Cr]`.
+    pub chroma_weight: [i32; 2],
+    /// Chroma additive offsets `[Cb, Cr]`.
+    pub chroma_offset: [i32; 2],
+}
+
+/// Explicit `pred_weight_table()` parameters parsed from a P or B slice header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredWeightTable {
+    /// `luma_log2_weight_denom` (`0..=7`).
+    pub luma_log2_weight_denom: u8,
+    /// `chroma_log2_weight_denom` (`0..=7`).
+    pub chroma_log2_weight_denom: u8,
+    /// Explicit weights for L0 references (`0..=num_ref_idx_l0_active_minus1`).
+    pub l0: Vec<RefWeight>,
+    /// Explicit weights for L1 references (`0..=num_ref_idx_l1_active_minus1` in B slices).
+    pub l1: Vec<RefWeight>,
+}
+
 /// Parsed H.264 slice header prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceHeader {
@@ -63,6 +89,8 @@ pub struct SliceHeader {
     pub ref_pic_list_mod_l0: Vec<(u32, u32)>,
     /// `ref_pic_list_modification` entries `(idc, val)` for L1.
     pub ref_pic_list_mod_l1: Vec<(u32, u32)>,
+    /// `pred_weight_table` parameters when explicit weighted prediction is active.
+    pub pred_weight_table: Option<PredWeightTable>,
     /// `cabac_init_idc` (`0..=2`, present in P/B CABAC slices; `0` otherwise).
     pub cabac_init_idc: u8,
 }
@@ -126,6 +154,7 @@ impl SliceHeader {
             direct_spatial_mv_pred_flag: true,
             ref_pic_list_mod_l0: Vec::new(),
             ref_pic_list_mod_l1: Vec::new(),
+            pred_weight_table: None,
             cabac_init_idc: 0,
         })
     }
@@ -192,12 +221,13 @@ impl SliceHeader {
         if (pps.weighted_pred_flag && matches!(hdr.slice_type, SliceType::P | SliceType::Sp))
             || (pps.weighted_bipred_idc == 1 && hdr.slice_type == SliceType::B)
         {
-            skip_pred_weight_table(
+            hdr.pred_weight_table = Some(parse_pred_weight_table(
                 br,
                 hdr.slice_type,
                 hdr.num_ref_idx_l0_active_minus1,
                 hdr.num_ref_idx_l1_active_minus1,
-            )?;
+                sps.chroma_format_idc != 0,
+            )?);
         }
 
         if nal_ref_idc != 0 {
@@ -251,39 +281,80 @@ impl SliceHeader {
     }
 }
 
-fn skip_pred_weight_table(
+fn parse_weight_list(
+    br: &mut BitReader<'_>,
+    active_minus1: u32,
+    luma_denom: u8,
+    chroma_denom: u8,
+    has_chroma: bool,
+) -> Result<Vec<RefWeight>> {
+    let default_luma = 1_i32 << luma_denom;
+    let default_chroma = 1_i32 << chroma_denom;
+    let count = usize::try_from(active_minus1.saturating_add(1))
+        .map_err(|_| MediaError::InvalidData("pred_weight_table list count overflow".to_owned()))?
+        .min(32);
+    let mut list = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (luma_weight, luma_offset) = if br.read_bit()? {
+            (br.read_se()?, br.read_se()?)
+        } else {
+            (default_luma, 0)
+        };
+        let mut chroma_weight = [default_chroma; 2];
+        let mut chroma_offset = [0_i32; 2];
+        if has_chroma && br.read_bit()? {
+            for idx in 0..2 {
+                chroma_weight[idx] = br.read_se()?;
+                chroma_offset[idx] = br.read_se()?;
+            }
+        }
+        list.push(RefWeight {
+            luma_weight,
+            luma_offset,
+            chroma_weight,
+            chroma_offset,
+        });
+    }
+    Ok(list)
+}
+
+fn parse_pred_weight_table(
     br: &mut BitReader<'_>,
     slice_type: SliceType,
     l0_active_minus1: u32,
     l1_active_minus1: u32,
-) -> Result<()> {
-    let _luma_log2_weight_denom = br.read_ue()?;
-    let _chroma_log2_weight_denom = br.read_ue()?;
-    for _ in 0..=l0_active_minus1 {
-        if br.read_bit()? {
-            let _luma_weight = br.read_se()?;
-            let _luma_offset = br.read_se()?;
-        }
-        if br.read_bit()? {
-            for _ in 0..2 {
-                let _chroma_weight = br.read_se()?;
-                let _chroma_offset = br.read_se()?;
-            }
-        }
+    has_chroma: bool,
+) -> Result<PredWeightTable> {
+    let raw_luma_denom = br.read_ue()?;
+    if raw_luma_denom > 7 {
+        return Err(MediaError::InvalidData(format!(
+            "luma_log2_weight_denom {raw_luma_denom} out of range (0..=7)"
+        )));
     }
-    if slice_type == SliceType::B {
-        for _ in 0..=l1_active_minus1 {
-            if br.read_bit()? {
-                let _luma_weight = br.read_se()?;
-                let _luma_offset = br.read_se()?;
-            }
-            if br.read_bit()? {
-                for _ in 0..2 {
-                    let _chroma_weight = br.read_se()?;
-                    let _chroma_offset = br.read_se()?;
-                }
-            }
+    let luma_denom = u8::try_from(raw_luma_denom).unwrap_or(0);
+    let chroma_denom = if has_chroma {
+        let raw_chroma_denom = br.read_ue()?;
+        if raw_chroma_denom > 7 {
+            return Err(MediaError::InvalidData(format!(
+                "chroma_log2_weight_denom {raw_chroma_denom} out of range (0..=7)"
+            )));
         }
-    }
-    Ok(())
+        u8::try_from(raw_chroma_denom).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let l0 = parse_weight_list(br, l0_active_minus1, luma_denom, chroma_denom, has_chroma)?;
+    let l1 = if slice_type == SliceType::B {
+        parse_weight_list(br, l1_active_minus1, luma_denom, chroma_denom, has_chroma)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(PredWeightTable {
+        luma_log2_weight_denom: luma_denom,
+        chroma_log2_weight_denom: chroma_denom,
+        l0,
+        l1,
+    })
 }

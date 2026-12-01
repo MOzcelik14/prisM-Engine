@@ -424,3 +424,194 @@ pub fn predict_intra_8x8_chroma_with_tl(
         }
     }
 }
+
+/// Neighboring reconstructed pixels for `Intra_8x8` prediction (ITU-T H.264 §8.3.2.2).
+pub struct Intra8x8Neighbors<'a> {
+    /// 8 top samples (`p[0..8, -1]`).
+    pub top: Option<&'a [u8; 8]>,
+    /// 8 top-right samples (`p[8..16, -1]`); falls back to `top[7]` when unavailable.
+    pub top_right: Option<&'a [u8; 8]>,
+    /// 8 left samples (`p[-1, 0..8]`).
+    pub left: Option<&'a [u8; 8]>,
+    /// Top-left corner sample (`p[-1, -1]`).
+    pub top_left: Option<u8>,
+}
+
+fn filter_top_8x8(nbr: &Intra8x8Neighbors<'_>) -> [u8; 16] {
+    let Some(t) = nbr.top else {
+        return [128; 16];
+    };
+    let mut raw = [t[7]; 16];
+    raw[..8].copy_from_slice(t);
+    if let Some(tr) = nbr.top_right {
+        raw[8..16].copy_from_slice(tr);
+    }
+    let mut out = [0_u8; 16];
+    let prev0 = nbr.top_left.unwrap_or(raw[0]);
+    out[0] = ((u16::from(prev0) + 2 * u16::from(raw[0]) + u16::from(raw[1]) + 2) >> 2) as u8;
+    for i in 1..15 {
+        out[i] = ((u16::from(raw[i - 1]) + 2 * u16::from(raw[i]) + u16::from(raw[i + 1]) + 2) >> 2)
+            as u8;
+    }
+    out[15] = ((u16::from(raw[14]) + 3 * u16::from(raw[15]) + 2) >> 2) as u8;
+    out
+}
+
+fn filter_left_8x8(nbr: &Intra8x8Neighbors<'_>) -> [u8; 8] {
+    let Some(l) = nbr.left else {
+        return [128; 8];
+    };
+    let mut out = [0_u8; 8];
+    let prev0 = nbr.top_left.unwrap_or(l[0]);
+    out[0] = ((u16::from(prev0) + 2 * u16::from(l[0]) + u16::from(l[1]) + 2) >> 2) as u8;
+    for i in 1..7 {
+        out[i] = ((u16::from(l[i - 1]) + 2 * u16::from(l[i]) + u16::from(l[i + 1]) + 2) >> 2) as u8;
+    }
+    out[7] = ((u16::from(l[6]) + 3 * u16::from(l[7]) + 2) >> 2) as u8;
+    out
+}
+
+fn avg2_u8(a: u8, b: u8) -> u8 {
+    ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
+}
+
+fn avg3_u8(a: u8, b: u8, c: u8) -> u8 {
+    ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
+}
+
+fn predict_8x8_half_angle(
+    main_f: &[u8],
+    side_f: &[u8],
+    tlf: u8,
+    out: &mut [u8; 64],
+    transpose: bool,
+) {
+    for y in 0..8_usize {
+        for x in 0..8_usize {
+            let (major, minor) = if transpose { (y, x) } else { (x, y) };
+            let z = 2 * isize::try_from(major).unwrap_or(0) - isize::try_from(minor).unwrap_or(0);
+            let val = if z >= 0 && z % 2 == 0 {
+                let idx = major - (minor >> 1);
+                let a = if idx > 0 { main_f[idx - 1] } else { tlf };
+                avg2_u8(a, main_f[idx])
+            } else if z > 0 {
+                let idx = major - (minor >> 1);
+                if idx > 1 {
+                    avg3_u8(main_f[idx - 2], main_f[idx - 1], main_f[idx])
+                } else {
+                    avg3_u8(tlf, main_f[0], main_f[1])
+                }
+            } else if z == -1 {
+                avg3_u8(side_f[0], tlf, main_f[0])
+            } else if z == -2 {
+                avg3_u8(side_f[1], side_f[0], tlf)
+            } else {
+                let k = z.unsigned_abs();
+                avg3_u8(side_f[k - 1], side_f[k - 2], side_f[k - 3])
+            };
+            out[y * 8 + x] = val;
+        }
+    }
+}
+
+/// Generates an 8x8 High Profile luma intra prediction block in row-major order
+/// with §8.3.2.2.1 reference sample low-pass filtering.
+pub fn predict_intra_8x8(mode: Intra4x4Mode, nbr: &Intra8x8Neighbors<'_>, out: &mut [u8; 64]) {
+    let tf = filter_top_8x8(nbr);
+    let lf = filter_left_8x8(nbr);
+    let tlf = match (nbr.top, nbr.left, nbr.top_left) {
+        (Some(t), Some(l), Some(tl)) => avg3_u8(l[0], tl, t[0]),
+        _ => 128,
+    };
+
+    match mode {
+        Intra4x4Mode::Vertical => {
+            for r in 0..8 {
+                out[r * 8..(r + 1) * 8].copy_from_slice(&tf[..8]);
+            }
+        }
+        Intra4x4Mode::Horizontal => {
+            for r in 0..8 {
+                out[r * 8..(r + 1) * 8].fill(lf[r]);
+            }
+        }
+        Intra4x4Mode::Dc => {
+            let dc = match (nbr.top.is_some(), nbr.left.is_some()) {
+                (true, true) => {
+                    let sum: u32 = tf[..8].iter().chain(lf.iter()).map(|&v| u32::from(v)).sum();
+                    ((sum + 8) >> 4) as u8
+                }
+                (true, false) => {
+                    let sum: u32 = tf[..8].iter().map(|&v| u32::from(v)).sum();
+                    ((sum + 4) >> 3) as u8
+                }
+                (false, true) => {
+                    let sum: u32 = lf.iter().map(|&v| u32::from(v)).sum();
+                    ((sum + 4) >> 3) as u8
+                }
+                (false, false) => 128,
+            };
+            out.fill(dc);
+        }
+        Intra4x4Mode::DiagonalDownLeft => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    out[y * 8 + x] = if x == 7 && y == 7 {
+                        ((u16::from(tf[14]) + 3 * u16::from(tf[15]) + 2) >> 2) as u8
+                    } else {
+                        avg3_u8(tf[x + y], tf[x + y + 1], tf[x + y + 2])
+                    };
+                }
+            }
+        }
+        Intra4x4Mode::DiagonalDownRight => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    out[y * 8 + x] = match x.cmp(&y) {
+                        std::cmp::Ordering::Greater => {
+                            let d = x - y;
+                            let a = if d == 1 { tlf } else { tf[d - 2] };
+                            avg3_u8(a, tf[d - 1], tf[d])
+                        }
+                        std::cmp::Ordering::Less => {
+                            let d = y - x;
+                            let a = if d == 1 { tlf } else { lf[d - 2] };
+                            avg3_u8(a, lf[d - 1], lf[d])
+                        }
+                        std::cmp::Ordering::Equal => avg3_u8(lf[0], tlf, tf[0]),
+                    };
+                }
+            }
+        }
+        Intra4x4Mode::VerticalRight => predict_8x8_half_angle(&tf[..8], &lf, tlf, out, false),
+        Intra4x4Mode::HorizontalDown => predict_8x8_half_angle(&lf, &tf[..8], tlf, out, true),
+        Intra4x4Mode::VerticalLeft => {
+            for y in 0..8 {
+                let half = y >> 1;
+                for x in 0..8 {
+                    out[y * 8 + x] = if y % 2 == 0 {
+                        avg2_u8(tf[x + half], tf[x + half + 1])
+                    } else {
+                        avg3_u8(tf[x + half], tf[x + half + 1], tf[x + half + 2])
+                    };
+                }
+            }
+        }
+        Intra4x4Mode::HorizontalUp => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let z_hu = x + 2 * y;
+                    out[y * 8 + x] = if z_hu < 13 && z_hu % 2 == 0 {
+                        avg2_u8(lf[z_hu >> 1], lf[(z_hu >> 1) + 1])
+                    } else if z_hu < 13 {
+                        avg3_u8(lf[z_hu >> 1], lf[(z_hu >> 1) + 1], lf[(z_hu >> 1) + 2])
+                    } else if z_hu == 13 {
+                        ((u16::from(lf[6]) + 3 * u16::from(lf[7]) + 2) >> 2) as u8
+                    } else {
+                        lf[7]
+                    };
+                }
+            }
+        }
+    }
+}

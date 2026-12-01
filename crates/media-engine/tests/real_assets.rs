@@ -338,6 +338,16 @@ fn real_x264_main_cabac_bframes_mp4_demux_and_decode() {
     );
 }
 
+#[test]
+fn real_x264_high_default_mp4_demux_and_decode() {
+    verify_cabac_mp4_video_frames(
+        "synth_64x64_high_default.mp4",
+        "synth_64x64_high_default.yuv",
+        true,
+        8,
+    );
+}
+
 fn y_psnr(data: &[u8], stride: usize, ref_y: &[u8]) -> f64 {
     plane_psnr(data, stride, ref_y, 64, 64)
 }

@@ -9,7 +9,7 @@ use media_video::{PixelFormat, VideoFrame};
 use crate::decoder::{DecodedFrame, Decoder};
 use crate::h264::cabac::CabacDecoder;
 use crate::h264::cabac_mb::{
-    BSliceInfo, decode_cabac_b_slice, decode_cabac_i_slice, decode_cabac_p_slice,
+    BSliceInfo, PSliceInfo, decode_cabac_b_slice, decode_cabac_i_slice, decode_cabac_p_slice,
 };
 use crate::h264::deblock::deblock_frame;
 use crate::h264::dpb::DecodedPictureBuffer;
@@ -258,7 +258,9 @@ impl H264Decoder {
         let direct_8x8_inference_flag = sps.direct_8x8_inference_flag;
         let cabac = pps.cabac;
         let weighted_bipred_idc = pps.weighted_bipred_idc;
+        let transform_8x8_mode_flag = pps.transform_8x8_mode_flag;
         let chroma_qp_index_offset = pps.chroma_qp_index_offset;
+        let second_chroma_qp_index_offset = pps.second_chroma_qp_index_offset;
 
         let cur_poc = self.compute_poc(poc_type, log2_poc_lsb, &slice, hdr.nal_ref_idc != 0);
         let cfg = SliceDecodeCfg {
@@ -268,10 +270,12 @@ impl H264Decoder {
             direct_8x8_inference_flag,
             cabac,
             weighted_bipred_idc,
+            transform_8x8_mode_flag,
         };
 
         let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
         mb_ctx.chroma_qp_index_offset = chroma_qp_index_offset;
+        mb_ctx.second_chroma_qp_index_offset = second_chroma_qp_index_offset;
         self.decode_slice_body(&mut br, &slice, &cfg, &mut frame, &mut mb_ctx)?;
         deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
 
@@ -309,20 +313,25 @@ impl H264Decoder {
             let remaining = br.read_aligned_bytes(br.bytes_remaining())?;
             let mut cabac = CabacDecoder::new(remaining)?;
             match slice.slice_type {
-                SliceType::I => decode_cabac_i_slice(&mut cabac, frame, mb_ctx, total_mbs),
+                SliceType::I => decode_cabac_i_slice(
+                    &mut cabac,
+                    frame,
+                    mb_ctx,
+                    total_mbs,
+                    cfg.transform_8x8_mode_flag,
+                ),
                 SliceType::P => {
                     let (ref_l0, _) =
                         self.dpb
                             .build_ref_lists(slice, cfg.cur_poc, cfg.max_frame_num);
-                    decode_cabac_p_slice(
-                        &mut cabac,
-                        frame,
-                        &ref_l0,
-                        slice.num_ref_idx_l0_active_minus1,
-                        slice.cabac_init_idc,
-                        mb_ctx,
-                        total_mbs,
-                    )
+                    let info = PSliceInfo {
+                        ref_l0: &ref_l0,
+                        num_ref_idx_l0_active_minus1: slice.num_ref_idx_l0_active_minus1,
+                        cabac_init_idc: slice.cabac_init_idc,
+                        transform_8x8_mode_flag: cfg.transform_8x8_mode_flag,
+                        pred_weight_table: slice.pred_weight_table.as_ref(),
+                    };
+                    decode_cabac_p_slice(&mut cabac, frame, &info, mb_ctx, total_mbs)
                 }
                 SliceType::B => {
                     let (ref_l0, ref_l1) =
@@ -338,6 +347,8 @@ impl H264Decoder {
                         weighted_bipred_idc: cfg.weighted_bipred_idc,
                         direct_spatial_mv_pred_flag: slice.direct_spatial_mv_pred_flag,
                         direct_8x8_inference_flag: cfg.direct_8x8_inference_flag,
+                        transform_8x8_mode_flag: cfg.transform_8x8_mode_flag,
+                        pred_weight_table: slice.pred_weight_table.as_ref(),
                     };
                     decode_cabac_b_slice(&mut cabac, frame, &info, mb_ctx, total_mbs)
                 }
@@ -375,6 +386,7 @@ struct SliceDecodeCfg {
     direct_8x8_inference_flag: bool,
     cabac: bool,
     weighted_bipred_idc: u8,
+    transform_8x8_mode_flag: bool,
 }
 
 impl Decoder for H264Decoder {
