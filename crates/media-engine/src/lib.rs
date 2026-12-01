@@ -5,7 +5,11 @@
 //! frame-accurate seeking and cooperative cancellation.
 
 pub mod cancel;
+pub mod clock;
 pub mod session;
+pub mod sync;
 
 pub use cancel::CancellationToken;
+pub use clock::{ClockSource, MediaClock, PlaybackState};
 pub use session::MediaSession;
+pub use sync::{PlaybackController, SyncConfig, VideoStep};
