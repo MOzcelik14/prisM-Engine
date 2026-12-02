@@ -5,14 +5,43 @@ use media_core::{MediaError, Result};
 use crate::format::{ChannelLayout, SampleFormat, SampleLayout};
 use crate::frame::AudioFrame;
 
+/// Resampling algorithm quality used during sample-rate conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResampleQuality {
+    /// Fast 2-tap linear interpolation.
+    FastLinear,
+    /// 16-tap Hann-windowed sinc interpolation with anti-aliasing low-pass scaling (default).
+    #[default]
+    WindowedSinc,
+}
+
 /// Converts an [`AudioFrame`] to the requested sample rate, channel layout,
-/// sample format, and memory layout.
+/// sample format, and memory layout using default high-quality [`ResampleQuality::WindowedSinc`].
 pub fn convert_audio_frame(
     frame: &AudioFrame,
     target_rate: u32,
     target_channels: ChannelLayout,
     target_format: SampleFormat,
     target_layout: SampleLayout,
+) -> Result<AudioFrame> {
+    convert_audio_frame_with_quality(
+        frame,
+        target_rate,
+        target_channels,
+        target_format,
+        target_layout,
+        ResampleQuality::WindowedSinc,
+    )
+}
+
+/// Converts an [`AudioFrame`] using the specified [`ResampleQuality`].
+pub fn convert_audio_frame_with_quality(
+    frame: &AudioFrame,
+    target_rate: u32,
+    target_channels: ChannelLayout,
+    target_format: SampleFormat,
+    target_layout: SampleLayout,
+    quality: ResampleQuality,
 ) -> Result<AudioFrame> {
     let src_ch = usize::from(frame.channels());
     let dst_ch = usize::from(target_channels.channels());
@@ -43,7 +72,14 @@ pub fn convert_audio_frame(
     let resampled = if frame.sample_rate == target_rate {
         remapped
     } else {
-        resample_linear(&remapped, frame.num_samples, frame.sample_rate, target_rate)
+        match quality {
+            ResampleQuality::FastLinear => {
+                resample_linear(&remapped, frame.num_samples, frame.sample_rate, target_rate)
+            }
+            ResampleQuality::WindowedSinc => {
+                resample_windowed_sinc(&remapped, frame.num_samples, frame.sample_rate, target_rate)
+            }
+        }
     };
     let out_samples = resampled[0].len();
 
@@ -203,6 +239,76 @@ fn resample_linear(src: &[Vec<f32>], in_len: usize, in_rate: u32, out_rate: u32)
             *slot = s_ch[idx0] + (s_ch[idx1] - s_ch[idx0]) * frac;
         }
     }
+    out
+}
+
+fn resample_windowed_sinc(
+    src: &[Vec<f32>],
+    in_len: usize,
+    in_rate: u32,
+    out_rate: u32,
+) -> Vec<Vec<f32>> {
+    const HALF_TAPS: isize = 8;
+    const HALF_TAPS_F: f64 = 8.0;
+
+    let out_len_u64 = (u64::try_from(in_len).unwrap_or(0) * u64::from(out_rate))
+        .div_ceil(u64::from(in_rate))
+        .max(1);
+    let out_len = usize::try_from(out_len_u64).unwrap_or(in_len);
+
+    let mut out = vec![vec![0.0_f32; out_len]; src.len()];
+    let ratio = f64::from(in_rate) / f64::from(out_rate);
+    let cutoff = if out_rate < in_rate {
+        f64::from(out_rate) / f64::from(in_rate)
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_wrap)]
+    let max_idx = (in_len - 1) as isize;
+
+    for (ch, dst) in out.iter_mut().enumerate() {
+        let s_ch = &src[ch];
+        for (i, slot) in dst.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let center = (i as f64) * ratio;
+            #[allow(clippy::cast_possible_truncation)]
+            let base = center.floor() as isize;
+            let mut sum = 0.0_f64;
+            let mut w_sum = 0.0_f64;
+
+            for k in (base - (HALF_TAPS - 1))..=(base + HALF_TAPS) {
+                #[allow(clippy::cast_precision_loss)]
+                let d = (k as f64) - center;
+                if d.abs() >= HALF_TAPS_F {
+                    continue;
+                }
+                let hann = 0.5 + 0.5 * (std::f64::consts::PI * d / HALF_TAPS_F).cos();
+                let sinc = if d.abs() < 1e-12 {
+                    1.0
+                } else {
+                    let x = std::f64::consts::PI * d * cutoff;
+                    x.sin() / x
+                };
+                let w = hann * sinc * cutoff;
+                #[allow(clippy::cast_sign_loss)]
+                let idx = k.clamp(0, max_idx) as usize;
+                sum += w * f64::from(s_ch[idx]);
+                w_sum += w;
+            }
+
+            if w_sum.abs() < 1e-12 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let nearest = (center.round().max(0.0) as usize).min(in_len - 1);
+                *slot = s_ch[nearest];
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *slot = (sum / w_sum) as f32;
+                }
+            }
+        }
+    }
+
     out
 }
 

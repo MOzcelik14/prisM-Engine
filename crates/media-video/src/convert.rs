@@ -8,7 +8,7 @@ use crate::frame::VideoFrame;
 
 /// Converts a [`PixelFormat::Yuv420p`] video frame into [`PixelFormat::Rgba8`].
 ///
-/// Respects `frame.color_space` (`Bt601` / `Bt709`, defaulting to `Bt709` when
+/// Respects `frame.color_space` (`Bt601` / `Bt709` / `Bt2020`, defaulting to `Bt709` when
 /// unspecified) and `frame.color_range` (`Limited` / `Full`, defaulting to
 /// `Limited` when unspecified). Handles both even and odd frame dimensions.
 pub fn yuv420p_to_rgba8(frame: &VideoFrame) -> Result<VideoFrame> {
@@ -93,11 +93,10 @@ impl ColorCoeffs {
     /// Fixed-point 10-bit scale (`1 << 10 = 1024`).
     const fn from_metadata(space: ColorSpace, range: ColorRange) -> Self {
         let is_full = matches!(range, ColorRange::Full);
-        let is_bt601 = matches!(space, ColorSpace::Bt601);
 
-        match (is_bt601, is_full) {
+        match (space, is_full) {
             // BT.601 Limited (16..235 luma, 16..240 chroma)
-            (true, false) => Self {
+            (ColorSpace::Bt601, false) => Self {
                 y_offset: 16,
                 y_scale: 1192, // 255/219 * 1024
                 cr_to_r: 1634, // 1.596 * 1024
@@ -106,7 +105,7 @@ impl ColorCoeffs {
                 cb_to_b: 2066, // 2.018 * 1024
             },
             // BT.601 Full (0..255)
-            (true, true) => Self {
+            (ColorSpace::Bt601, true) => Self {
                 y_offset: 0,
                 y_scale: 1024,
                 cr_to_r: 1436, // 1.402 * 1024
@@ -114,8 +113,26 @@ impl ColorCoeffs {
                 cr_to_g: -731, // -0.714136 * 1024
                 cb_to_b: 1815, // 1.772 * 1024
             },
-            // BT.709 Limited (default for HD H.264)
-            (false, false) => Self {
+            // BT.2020 Limited (16..235 luma, 16..240 chroma)
+            (ColorSpace::Bt2020, false) => Self {
+                y_offset: 16,
+                y_scale: 1192, // 255/219 * 1024
+                cr_to_r: 1719, // 1.6787 * 1024
+                cb_to_g: -192, // -0.1873 * 1024
+                cr_to_g: -666, // -0.6504 * 1024
+                cb_to_b: 2193, // 2.1418 * 1024
+            },
+            // BT.2020 Full (0..255)
+            (ColorSpace::Bt2020, true) => Self {
+                y_offset: 0,
+                y_scale: 1024,
+                cr_to_r: 1510, // 1.4746 * 1024
+                cb_to_g: -168, // -0.1645 * 1024
+                cr_to_g: -585, // -0.5714 * 1024
+                cb_to_b: 1927, // 1.8814 * 1024
+            },
+            // BT.709 Limited (default for HD / Unspecified)
+            (_, false) => Self {
                 y_offset: 16,
                 y_scale: 1192, // 255/219 * 1024
                 cr_to_r: 1836, // 1.7927 * 1024
@@ -124,7 +141,7 @@ impl ColorCoeffs {
                 cb_to_b: 2163, // 2.1124 * 1024
             },
             // BT.709 Full
-            (false, true) => Self {
+            (_, true) => Self {
                 y_offset: 0,
                 y_scale: 1024,
                 cr_to_r: 1613, // 1.5748 * 1024

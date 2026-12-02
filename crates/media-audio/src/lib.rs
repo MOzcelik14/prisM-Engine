@@ -5,6 +5,9 @@ pub mod convert;
 pub mod format;
 pub mod frame;
 
-pub use convert::{convert_audio_frame, to_playback_s16le_48k_stereo};
+pub use convert::{
+    ResampleQuality, convert_audio_frame, convert_audio_frame_with_quality,
+    to_playback_s16le_48k_stereo,
+};
 pub use format::{ChannelLayout, SampleFormat, SampleLayout};
 pub use frame::{AudioBuffer, AudioFrame};

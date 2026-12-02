@@ -1,8 +1,8 @@
 //! Integration tests for `media-audio` sample format conversion and resampling.
 
 use media_audio::{
-    AudioFrame, ChannelLayout, SampleFormat, SampleLayout, convert_audio_frame,
-    to_playback_s16le_48k_stereo,
+    AudioFrame, ChannelLayout, ResampleQuality, SampleFormat, SampleLayout, convert_audio_frame,
+    convert_audio_frame_with_quality, to_playback_s16le_48k_stereo,
 };
 use media_core::{FrameInfo, MediaError, TimeBase};
 
@@ -88,4 +88,83 @@ fn i16_roundtrip_and_zero_rate_rejected() {
         ),
         Err(MediaError::InvalidData(_))
     ));
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn windowed_sinc_resamples_44100_to_48000_sine_accurately() {
+    let info = FrameInfo::new(TimeBase::MILLIS);
+    let in_rate = 44_100_u32;
+    let out_rate = 48_000_u32;
+    let in_samples = 4_410_usize; // 100 ms
+    let freq_hz = 1_000.0_f64;
+
+    let mut src = AudioFrame::allocate(
+        in_rate,
+        ChannelLayout::Mono,
+        SampleFormat::F32,
+        SampleLayout::Planar,
+        in_samples,
+        info,
+    )
+    .unwrap();
+    let plane = &mut src.buffer.planes_mut()[0];
+    for i in 0..in_samples {
+        let s = (2.0 * std::f64::consts::PI * freq_hz * (i as f64) / f64::from(in_rate)).sin();
+        #[allow(clippy::cast_possible_truncation)]
+        let val = s as f32;
+        plane[i * 4..(i + 1) * 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    let out_sinc = convert_audio_frame_with_quality(
+        &src,
+        out_rate,
+        ChannelLayout::Mono,
+        SampleFormat::F32,
+        SampleLayout::Planar,
+        ResampleQuality::WindowedSinc,
+    )
+    .unwrap();
+    let out_linear = convert_audio_frame_with_quality(
+        &src,
+        out_rate,
+        ChannelLayout::Mono,
+        SampleFormat::F32,
+        SampleLayout::Planar,
+        ResampleQuality::FastLinear,
+    )
+    .unwrap();
+
+    assert_eq!(out_sinc.num_samples, 4_800);
+    assert_eq!(out_linear.num_samples, 4_800);
+
+    let compute_snr = |frame: &AudioFrame| -> f64 {
+        let raw = frame.buffer.plane(0).unwrap();
+        let mut sig = 0.0_f64;
+        let mut err = 0.0_f64;
+        for i in 16..(frame.num_samples - 16) {
+            let got = f64::from(f32::from_ne_bytes([
+                raw[i * 4],
+                raw[i * 4 + 1],
+                raw[i * 4 + 2],
+                raw[i * 4 + 3],
+            ]));
+            let expected =
+                (2.0 * std::f64::consts::PI * freq_hz * (i as f64) / f64::from(out_rate)).sin();
+            sig += expected * expected;
+            err += (got - expected) * (got - expected);
+        }
+        10.0 * (sig / err).log10()
+    };
+
+    let snr_sinc = compute_snr(&out_sinc);
+    let snr_linear = compute_snr(&out_linear);
+    assert!(
+        snr_sinc > 45.0,
+        "WindowedSinc 44.1k->48k SNR too low: {snr_sinc:.2} dB"
+    );
+    assert!(
+        snr_sinc > snr_linear,
+        "expected WindowedSinc ({snr_sinc:.2} dB) > FastLinear ({snr_linear:.2} dB)"
+    );
 }
