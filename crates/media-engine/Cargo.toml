@@ -18,3 +18,7 @@ media-video = { path = "../media-video" }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "engine_bench"
+harness = false

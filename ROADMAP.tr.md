@@ -19,52 +19,55 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 **Çıkış Kriteri:** `BitReader`, Exp-Golomb ve bayt hizalama test vektörlerinin %100'ünden geçer; bozuk/kesilmiş girdiler paniklemeden deterministik `MediaError` döndürür.
 
-## Faz 2 — Kapsayıcı Desteği (MP4/MOV Demuxing — Tamamlandı)
-- ISO BMFF kutu ayrıştırıcısı (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`)
-- Örnek tablosu indeksleme (`stts`, `stsc`, `stsz`, `stco`/`co64`, `ctts`, `stss`)
-- SMPTE `timecode` meta veri çıkarımı ile MP4/MOV `Demuxer` uygulaması
+## Faz 2 — Kapsayıcı Desteği (MP4/MOV, fMP4, MKV/WebM Demuxing — Tamamlandı)
+- ISO BMFF kutu ayrıştırıcısı (`ftyp`, `moov`, `trak`, `mdia`, `stbl`, `mdat`) ve Parçalı MP4 (`moof`, `traf`, `trun`, `mvex`)
+- Matroska / `WebM` EBML ayrıştırıcısı (`MkvDemuxer`, Xiph/Fixed/EBML lacing, bilinmeyen boyutlu cluster desteği)
+- Örnek tablosu indeksleme (`stts`, `stsc`, `stsz`, `stco`/`co64`, `ctts`, `stss`) ve birleşik `probe_container` / `open_demuxer`
+- SMPTE `timecode` meta veri çıkarımı ile MP4/MOV/MKV `Demuxer` uygulaması
 - Bellek içi keyframe indeksi ve GOP-duyarlı keyframe arama (`SeekMode::KeyframeBefore`)
 
-**Çıkış Kriteri:** Tüm MP4/MOV test varlıklarının analizi ve ayrıştırılması referans paket sayılarını, PTS/DTS değerlerini ve keyframe konumlarını birebir eşler; kesilmiş/bozuk kutular sınırsız bellek tahsisi yapmadan hata döndürür.
+**Çıkış Kriteri:** Tüm MP4/MOV/fMP4/MKV test varlıklarının analizi ve ayrıştırılması referans paket sayılarını, PTS/DTS değerlerini ve keyframe konumlarını birebir eşler; kesilmiş/bozuk kutular sınırsız bellek tahsisi yapmadan hata döndürür.
 
-## Faz 3 — Video Çözme ve Renk Dönüşümü (Devam Ediyor)
-- [x] `media-video` içinde `Yuv420p -> Rgba8` renk dönüşümü (BT.601 / BT.709, Limited / Full aralık)
-- [x] H.264/AVC NAL, RBSP, AVCC (`avcC`), Annex-B, SPS, PPS, SliceHeader ve CABAC aritmetik çözücü
-- [x] **H.264/AVC 8-bit 4:2:0** makroblok yeniden yapılandırma (`I_PCM`, `I_16x16`, `I_4x4`, `P_Skip`, `P_L0_16x16`, çeyrek-piksel hareket dengeleme, deblocking filtresi ve DPB)
+## Faz 3 — Video Çözme ve Renk Dönüşümü (Tamamlandı)
+- [x] `media-video` içinde `Yuv420p -> Rgba8` renk dönüşümü (BT.601 / BT.709 / BT.2020, Limited / Full aralık) ve `scale_video_frame` (Nearest / Bilinear / Bicubic)
+- [x] H.264/AVC NAL, RBSP, AVCC (`avcC`), Annex-B, SPS, PPS (çoklu PPS), SliceHeader ve CABAC aritmetik çözücü
+- [x] **H.264/AVC 8-bit 4:2:0** Baseline, Main (CABAC B-kareler + POC sıralama) ve High Profile (8x8 DCT, `Intra_8x8`, açık/örtük ağırlıklı tahmin, özel ölçekleme listeleri, kırpma, deblocking ve DPB)
 - [x] Kare-hassas arama yardımcısı (`media-engine` içinde `MediaSession::seek_frame_accurate`)
 - [x] Yeniden kullanılabilir decoder oturum yaşam döngüsü (scrubbing sırasında `reset`)
 
 **Çıkış Kriteri:** Çözülen `Yuv420p` kareleri tüm H.264 test kliplerinde referans decoder çıktısıyla bit-birebir (veya belgelenmiş yuvarlama eşiği içinde) eşleşir; 1080p kısa-GOP test kliplerinde soğuk keyframe-hedef araması release derlemede 50 ms altında tamamlanır.
 
-## Faz 4 — Ses Altyapısı ve A/V Senkronizasyonu (Devam Ediyor)
-- [x] Örnek formatı dönüşümü ve yeniden örnekleme (`convert_audio_frame`, `to_playback_s16le_48k_stereo`: `F32 Planar -> 48 kHz stereo I16 Interleaved`)
-- [x] `CodecRegistry`'de kayıtlı `PcmDecoder` (`U8`/`I16`/`I32`/`F32`)
-- [ ] Ses paketi çerçeveleme ve örnek-hassas PTS takibi
-- [ ] MP4 içinde `AAC` ses çözücü
+## Faz 4 — Ses Altyapısı ve A/V Senkronizasyonu (Tamamlandı)
+- [x] Örnek formatı dönüşümü ve yeniden örnekleme (`convert_audio_frame`, `to_playback_s16le_48k_stereo`, 16-tap Hann windowed sinc yeniden örnekleyici)
+- [x] `CodecRegistry`'de kayıtlı `PcmDecoder` (`U8`/`I16`/`I32`/`F32`) ve yerel `AacDecoder` (AAC-LC)
+- [x] Ses paketi çerçeveleme, örnek-hassas PTS takibi, `MediaClock` ve `PlaybackController`
+- [x] 60+ dakikalık sentetik A/V zaman çizelgesinde sıfır-sapmalı tam sayı zaman hizalaması testi
 
 **Çıkış Kriteri:** Çözülen ses referans PCM ile `<= 1 LSB` içinde (tam sayı PCM için birebir) eşleşir ve 60+ dakikalık sentetik zaman çizelgesi testlerinde video akışlarıyla sıfır sapmalı tam sayı zaman hizalamasını korur.
 
 ---
 
-## Kilometre Taşı: `triM.` Oynatma ve Scrubbing Geçişine Hazırlık
+## Kilometre Taşı: `triM.` Oynatma ve Scrubbing Geçişine Hazırlık (Tamamlandı)
 `prisM. Engine`'i `triM.`'in arka uç arayüzünün arkasına (strangler pattern) almadan önce:
-- MP4/MOV + H.264/AVC + AAC/PCM çözme boru hattı `ffmpeg`/`ffprobe` başlatmadan uçtan uca çalışır
-- Desteklenmeyen kodekler/kapsayıcılar deterministik olarak `MediaError::UnsupportedCodec` / `UnsupportedFormat` döndürerek `triM.`'in temiz fallback yapmasını sağlar
-- Uzun süreli scrubbing/oynatma testi sınırlı RSS büyümesi gösterir (kare başına bellek sızıntısı yok)
-- Çoklu klip paralel çözme `Send + Sync` altında doğrulanır
+- [x] MP4/MOV/fMP4/MKV + H.264/AVC + AAC/PCM çözme boru hattı `ffmpeg`/`ffprobe` başlatmadan uçtan uca çalışır
+- [x] Desteklenmeyen kodekler/kapsayıcılar deterministik olarak `MediaError::UnsupportedCodec` / `UnsupportedFormat` döndürerek `triM.`'in temiz fallback yapmasını sağlar
+- [x] Uzun süreli scrubbing/oynatma testi sınırlı RSS büyümesi gösterir (kare başına bellek sızıntısı yok)
+- [x] Çoklu klip paralel çözme `Send + Sync` altında doğrulanır
 
 ---
 
-## Faz 5 — Kodlama ve Birleştirme (Dışa Aktarım Yolu)
-- Yerel `Encoder` boru hattı (`H.264` + `AAC`) ve `Muxer` uygulaması (`MP4`)
-- Bit hızı/CRF kontrolü, iptal kancaları ve meta veri koruma
+## Faz 5 — Kodlama ve Birleştirme (Dışa Aktarım Yolu — Devam Ediyor)
+- [x] ISO BMFF `Mp4Muxer`, `remux_to_mp4` / `remux_path_to_mp4` ve `prism_tool` CLI örneği
+- [ ] Yerel `Encoder` boru hattı (`H.264` + `AAC`)
+- [ ] Bit hızı/CRF kontrolü, iptal kancaları ve meta veri koruma
 
 **Çıkış Kriteri:** Dışa aktarılan MP4 dosyaları oynatılabilir ve kapsayıcı/bit akışı doğrulamasından hatasız geçer; dışa aktarım ortasında iptal kaynakları deterministik olarak temizler.
 
-## Faz 6 — Performans ve Tampon Havuzlama
-- Çerçeve tampon havuzlama (`FramePool` arayüzü) ve sıfır-kopya GPU düzlem aktarımı
-- SIMD hızlandırma ve çok iş parçacıklı slice/çerçeve işleme
-- Otomatik kıyaslamalar ve gerileme takibi
+## Faz 6 — Performans ve Tampon Havuzlama (Devam Ediyor)
+- [x] Çerçeve tampon havuzlama (`FramePool` arayüzü, `VideoFramePool`, `PooledVideoFrame`)
+- [x] Sıfır dış bağımlılıklı release benchmark paketi (`cargo bench -p media-engine`)
+- [ ] Sıfır-kopya GPU düzlem aktarımı, SIMD hızlandırma ve çok iş parçacıklı slice/çerçeve işleme
+- [ ] CI içinde otomatik gerileme takibi
 
 **Çıkış Kriteri:** Faz 3/4 temel ölçütlerine göre ölçülebilir hız ve bellek tahsisi iyileşmesi sağlanır.
 
