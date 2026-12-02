@@ -54,3 +54,6 @@ jobs:
 
       - name: Run documentation tests
         run: cargo test --doc --workspace
+
+      - name: Run release benchmark smoke check
+        run: cargo bench -p media-engine

@@ -32,7 +32,8 @@ struct ScaleDims {
 struct LinearTap {
     i0: usize,
     i1: usize,
-    frac: f64,
+    wx: u32,
+    inv_wx: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +339,7 @@ fn scale_nearest_rows<const CH: usize>(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+    clippy::similar_names,
     clippy::too_many_arguments
 )]
 fn scale_bilinear_rows<const CH: usize>(
@@ -358,20 +360,24 @@ fn scale_bilinear_rows<const CH: usize>(
         let row0 = &src_data[y_tap.i0 * src_stride..];
         let row1 = &src_data[y_tap.i1 * src_stride..];
         let d_off = local_y * dst_stride;
+        let wy = y_tap.wx;
+        let inv_wy = y_tap.inv_wx;
 
         for (dx, tap) in x_taps.iter().enumerate() {
             let dp = d_off + dx * CH;
             let x0_off = tap.i0 * CH;
             let x1_off = tap.i1 * CH;
+            let wx = tap.wx;
+            let inv_wx = tap.inv_wx;
             for c in 0..CH {
-                let p00 = f64::from(row0[x0_off + c]);
-                let p10 = f64::from(row0[x1_off + c]);
-                let p01 = f64::from(row1[x0_off + c]);
-                let p11 = f64::from(row1[x1_off + c]);
-                let top = p00 + (p10 - p00) * tap.frac;
-                let bot = p01 + (p11 - p01) * tap.frac;
-                let val = top + (bot - top) * y_tap.frac;
-                dst_data[dp + c] = val.round().clamp(0.0, 255.0) as u8;
+                let p00 = u32::from(row0[x0_off + c]);
+                let p10 = u32::from(row0[x1_off + c]);
+                let p01 = u32::from(row1[x0_off + c]);
+                let p11 = u32::from(row1[x1_off + c]);
+                let top = p00 * inv_wx + p10 * wx;
+                let bot = p01 * inv_wx + p11 * wx;
+                let val = (top * inv_wy + bot * wy + (1 << 15)) >> 16;
+                dst_data[dp + c] = val.min(255) as u8;
             }
         }
     }
@@ -441,16 +447,25 @@ fn clamp_coord(pos: f64, len: usize) -> usize {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
 #[inline]
 fn linear_taps(pos: f64, len: usize) -> LinearTap {
     let clamped = pos.clamp(0.0, (len - 1) as f64);
     let base = clamped.floor();
-    #[allow(clippy::cast_sign_loss)]
     let i0 = (base as usize).min(len - 1);
     let i1 = (i0 + 1).min(len - 1);
     let frac = clamped - base;
-    LinearTap { i0, i1, frac }
+    let wx = (frac * 256.0).round().clamp(0.0, 256.0) as u32;
+    LinearTap {
+        i0,
+        i1,
+        wx,
+        inv_wx: 256 - wx,
+    }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]

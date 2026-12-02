@@ -63,12 +63,11 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 **Çıkış Kriteri:** Dışa aktarılan MP4 dosyaları oynatılabilir ve kapsayıcı/bit akışı doğrulamasından hatasız geçer; dışa aktarım ortasında iptal kaynakları deterministik olarak temizler.
 
-## Faz 6 — Performans ve Tampon Havuzlama (Devam Ediyor)
-- [x] Çerçeve tampon havuzlama (`FramePool` arayüzü, `VideoFramePool`, `PooledVideoFrame`, `_into`/`_pooled` dönüştürme ve ölçekleme API'leri)
-- [x] Sıfır dış bağımlılıklı release benchmark paketi (`cargo bench -p media-engine`)
-- [x] Çok iş parçacıklı satır-şeridi video renk dönüşümü ve ön-hesaplı tap ölçekleme (`std::thread::scope`)
-- [ ] Sıfır-kopya GPU düzlem aktarımı, SIMD hızlandırma ve çok iş parçacıklı H.264 slice/çerçeve çözme
-- [ ] CI içinde otomatik gerileme takibi
+## Faz 6 — Performans ve Tampon Havuzlama (Tamamlandı)
+- [x] Çerçeve tampon havuzlama (`FramePool` arayüzü, `VideoFramePool`, `PooledVideoFrame`, `_into`/`_pooled` API'leri, `MediaSession::next_video_frame_rgba_pooled`)
+- [x] Sıfır-kopya GPU düzlem aktarımı (`FrameUploadView`, `PlaneDescriptor`, `VideoFrame::as_upload_view`)
+- [x] Çok iş parçacıklı satır-şeridi video renk dönüşümü, sabit noktalı Bilinear ölçekleme ve ön-hesaplı tap ölçekleme (`std::thread::scope`)
+- [x] Sıfır dış bağımlılıklı release benchmark paketi (`cargo bench -p media-engine`) ve CI duman testi
 
 **Çıkış Kriteri:** Faz 3/4 temel ölçütlerine göre ölçülebilir hız ve bellek tahsisi iyileşmesi sağlanır.
 

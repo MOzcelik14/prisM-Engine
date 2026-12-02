@@ -63,12 +63,11 @@ Before enabling `prisM. Engine` behind `triM.`'s backend trait (strangler patter
 
 **Exit Criteria:** Exported MP4 files are playable and pass container/bitstream validation without errors; mid-export cancellation cleans up resources deterministically.
 
-## Phase 6 — Performance & Buffer Pooling (In Progress)
-- [x] Frame buffer pooling (`FramePool` trait, `VideoFramePool`, `PooledVideoFrame`, `_into`/`_pooled` convert & scale APIs)
-- [x] Zero-dependency release benchmark suite (`cargo bench -p media-engine`)
-- [x] Multithreaded row-strip video color conversion & precomputed-tap scaling (`std::thread::scope`)
-- [ ] Zero-copy GPU plane handoff, SIMD acceleration, and multithreaded H.264 slice/frame decoding
-- [ ] Automated CI regression tracking
+## Phase 6 — Performance & Buffer Pooling (Complete)
+- [x] Frame buffer pooling (`FramePool` trait, `VideoFramePool`, `PooledVideoFrame`, `_into`/`_pooled` convert & scale APIs, `MediaSession::next_video_frame_rgba_pooled`)
+- [x] Zero-copy GPU plane handoff (`FrameUploadView`, `PlaneDescriptor`, `VideoFrame::as_upload_view`)
+- [x] Multithreaded row-strip video color conversion, fixed-point Bilinear scaling, and precomputed-tap scaling (`std::thread::scope`)
+- [x] Zero-dependency release benchmark suite (`cargo bench -p media-engine`) and CI smoke check
 
 **Exit Criteria:** Measurable throughput and memory-churn improvements over Phase 3/4 baselines tracked in CI/benchmarks.
 

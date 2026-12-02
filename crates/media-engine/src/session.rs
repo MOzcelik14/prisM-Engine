@@ -7,6 +7,7 @@ use media_codecs::{CodecRegistry, DecodedFrame, Decoder, register_builtin_decode
 use media_container::{Demuxer, MkvDemuxer, Mp4Demuxer, SeekMode, open_demuxer};
 use media_core::{MediaError, MediaInfo, Result, StreamId, Timestamp};
 use media_io::{FileSource, MediaSource};
+use media_video::{FramePool, PixelFormat, VideoFrame, yuv420p_to_rgba8_pooled};
 
 use crate::cancel::CancellationToken;
 
@@ -159,6 +160,24 @@ impl<D: Demuxer> MediaSession<D> {
                     }
                 }
                 Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Decodes the next video frame and converts `Yuv420p` frames into `Rgba8`
+    /// using `pool` to eliminate per-frame heap allocations.
+    pub fn next_video_frame_rgba_pooled(
+        &mut self,
+        pool: &dyn FramePool,
+    ) -> Result<(StreamId, VideoFrame)> {
+        loop {
+            let (stream_id, frame) = self.next_frame()?;
+            if let DecodedFrame::Video(vf) = frame {
+                if vf.format == PixelFormat::Rgba8 {
+                    return Ok((stream_id, vf));
+                }
+                let rgba = yuv420p_to_rgba8_pooled(&vf, pool)?;
+                return Ok((stream_id, rgba));
             }
         }
     }

@@ -15,7 +15,7 @@ use media_core::{
 };
 use media_engine::{CancellationToken, ExportConfig, ExportSession, MediaSession};
 use media_io::MemorySource;
-use media_video::{PixelFormat, VideoFrame};
+use media_video::{FramePool, PixelFormat, VideoFrame, VideoFramePool};
 
 fn make_gradient_yuv420p(width: u32, height: u32, offset: u8, info: FrameInfo) -> VideoFrame {
     let mut frame = VideoFrame::allocate(width, height, PixelFormat::Yuv420p, info).expect("alloc");
@@ -346,8 +346,8 @@ fn export_session_h264_aac_mp4_roundtrip_and_cancel() {
     assert_eq!(stats.audio_packets, 3);
 
     let mp4_bytes = buf.into_inner();
-    let mut dec_session =
-        MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4_bytes)).expect("open exported");
+    let mut dec_session = MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4_bytes.clone()))
+        .expect("open exported");
     let mut v_count = 0_usize;
     let mut a_count = 0_usize;
     while let Ok((_, frame)) = dec_session.next_frame() {
@@ -358,6 +358,19 @@ fn export_session_h264_aac_mp4_roundtrip_and_cancel() {
     }
     assert_eq!(v_count, 3);
     assert_eq!(a_count, 3);
+
+    // Verify pooled RGBA decode + zero-copy GPU FrameUploadView on exported MP4
+    let pool = VideoFramePool::new(4, 16 * 1024 * 1024);
+    let mut pooled_session =
+        MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4_bytes)).expect("open pooled");
+    let (_, rgba_frame) = pooled_session
+        .next_video_frame_rgba_pooled(&pool)
+        .expect("next_video_frame_rgba_pooled");
+    let upload_view = rgba_frame.as_upload_view();
+    assert_eq!(upload_view.format, PixelFormat::Rgba8);
+    assert_eq!(upload_view.planes.len(), 1);
+    pool.release(rgba_frame);
+    assert_eq!(pool.stats().cached_frames, 1);
 
     // Verify cooperative cancellation aborts deterministically
     let cancel = CancellationToken::new();
