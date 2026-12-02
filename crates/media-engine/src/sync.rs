@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use media_audio::AudioFrame;
 use media_codecs::DecodedFrame;
-use media_container::{Demuxer, Mp4Demuxer};
+use media_container::{Demuxer, MkvDemuxer, Mp4Demuxer};
 use media_core::{
     FrameInfo, MediaError, MediaInfo, MediaType, Result, StreamId, TimeBase, Timestamp,
 };
@@ -80,6 +80,14 @@ impl<S: MediaSource> PlaybackController<Mp4Demuxer<S>> {
     /// Opens an MP4/MOV stream with built-in decoders and wraps it in a [`PlaybackController`].
     pub fn open_mp4_builtin(source: S, config: SyncConfig) -> Result<Self> {
         let session = MediaSession::open_mp4_builtin(source)?;
+        Ok(Self::new(session, config))
+    }
+}
+
+impl<S: MediaSource> PlaybackController<MkvDemuxer<S>> {
+    /// Opens a Matroska/`WebM` stream with built-in decoders and wraps it in a [`PlaybackController`].
+    pub fn open_mkv_builtin(source: S, config: SyncConfig) -> Result<Self> {
+        let session = MediaSession::open_mkv_builtin(source)?;
         Ok(Self::new(session, config))
     }
 }

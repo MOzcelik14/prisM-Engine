@@ -6,8 +6,8 @@ use std::path::Path;
 
 use media_audio::SampleFormat;
 use media_codecs::DecodedFrame;
-use media_core::{CodecId, MediaError};
-use media_engine::MediaSession;
+use media_core::{CodecId, MediaError, Timestamp};
+use media_engine::{MediaSession, PlaybackController, SyncConfig, VideoStep};
 use media_io::FileSource;
 
 fn asset_path(name: &str) -> std::path::PathBuf {
@@ -424,6 +424,113 @@ fn real_fmp4_h264_aac_demux_decode_and_seek() {
         }
     }
     assert_eq!(tail_v, 4, "expected 4 video frames in second fMP4 fragment");
+}
+
+#[test]
+fn real_mkv_h264_high_aac_demux_decode_and_seek() {
+    let mkv_path = asset_path("synth_64x64_h264_aac.mkv");
+    if !mkv_path.exists() {
+        return;
+    }
+
+    let mut session = MediaSession::open_mkv_builtin(FileSource::open(&mkv_path).unwrap()).unwrap();
+    assert_eq!(session.media_info().format_name, "matroska");
+    let vid_id = session.media_info().video_streams().next().unwrap().id;
+
+    let mut v_frames = Vec::new();
+    let mut a_count = 0_usize;
+    loop {
+        match session.next_frame() {
+            Ok((id, DecodedFrame::Video(vf))) if id == vid_id => v_frames.push(vf),
+            Ok((_id, DecodedFrame::Audio(_))) => a_count += 1,
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("MKV decode failed: {e}"),
+        }
+    }
+    assert_eq!(v_frames.len(), 8);
+    assert!(a_count > 0, "expected decoded AAC frames from MKV");
+
+    let yuv_path = asset_path("synth_64x64_h264_aac_mkv.yuv");
+    if yuv_path.exists() {
+        let ref_yuv = std::fs::read(&yuv_path).unwrap();
+        let frame_bytes = 64 * 64 * 3 / 2;
+        assert_eq!(ref_yuv.len(), 8 * frame_bytes);
+        for (idx, vf) in v_frames.iter().enumerate() {
+            let off = idx * frame_bytes;
+            let yp = &vf.buffer.planes()[0];
+            let up = &vf.buffer.planes()[1];
+            let vp = &vf.buffer.planes()[2];
+            let psnr_y = y_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + 64 * 64]);
+            let psnr_u = plane_psnr(
+                up.data(),
+                up.stride(),
+                &ref_yuv[off + 64 * 64..off + 64 * 64 + 32 * 32],
+                32,
+                32,
+            );
+            let psnr_v = plane_psnr(
+                vp.data(),
+                vp.stride(),
+                &ref_yuv[off + 64 * 64 + 32 * 32..off + frame_bytes],
+                32,
+                32,
+            );
+            assert!(psnr_y > 25.0, "MKV frame {idx} Y PSNR {psnr_y:.2} dB");
+            assert!(psnr_u > 25.0, "MKV frame {idx} U PSNR {psnr_u:.2} dB");
+            assert!(psnr_v > 25.0, "MKV frame {idx} V PSNR {psnr_v:.2} dB");
+        }
+    }
+
+    // Seek to second GOP keyframe region and decode to EndOfStream cleanly.
+    let seek_pts = v_frames[4].info.pts.unwrap_or(160);
+    session
+        .seek_keyframe(vid_id, Timestamp::new(seek_pts, v_frames[4].info.time_base))
+        .unwrap();
+    let mut tail_v = 0_usize;
+    loop {
+        match session.next_frame() {
+            Ok((id, DecodedFrame::Video(_))) if id == vid_id => tail_v += 1,
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("MKV post-seek decode failed: {e}"),
+        }
+    }
+    assert!(
+        (1..=8).contains(&tail_v),
+        "unexpected post-seek MKV count: {tail_v}"
+    );
+
+    // Synchronized A/V playback controller over MKV.
+    let mut ctrl = PlaybackController::open_mkv_builtin(
+        FileSource::open(&mkv_path).unwrap(),
+        SyncConfig::default(),
+    )
+    .unwrap();
+    ctrl.play();
+    let mut audio_eof = false;
+    let mut presented = 0_usize;
+    let mut reached_eos = false;
+    for _ in 0..500 {
+        if !audio_eof && ctrl.pull_audio().unwrap().is_none() {
+            audio_eof = true;
+        }
+        match ctrl.poll_video().unwrap() {
+            VideoStep::Present { .. } => presented += 1,
+            VideoStep::Wait(wait) => {
+                if audio_eof {
+                    ctrl.advance_clock(wait.max(std::time::Duration::from_millis(5)));
+                }
+            }
+            VideoStep::EndOfStream => {
+                reached_eos = true;
+                break;
+            }
+            VideoStep::Paused => panic!("MKV PlaybackController unexpectedly paused"),
+        }
+    }
+    assert!(reached_eos);
+    assert_eq!(presented, 8);
 }
 
 fn y_psnr(data: &[u8], stride: usize, ref_y: &[u8]) -> f64 {

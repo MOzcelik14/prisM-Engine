@@ -99,5 +99,16 @@ ffmpeg -y -v error \
 ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_fmp4_h264_aac.mp4" \
   -fps_mode passthrough -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_fmp4_h264_aac.yuv"
 
+# 11. 64x64 Matroska (.mkv) with High Profile H.264 B-frames + AAC-LC
+ffmpeg -y -v error \
+  -f lavfi -i "testsrc2=s=64x64:d=0.32:r=25" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.32" \
+  -ac 2 -c:v libx264 -pix_fmt yuv420p -g 4 -bf 2 -crf 20 \
+  -c:a aac -b:a 128k \
+  "$OUT_DIR/synth_64x64_h264_aac.mkv"
+
+ffmpeg -y -v error -i "$OUT_DIR/synth_64x64_h264_aac.mkv" \
+  -fps_mode passthrough -f rawvideo -pix_fmt yuv420p "$OUT_DIR/synth_64x64_h264_aac_mkv.yuv"
+
 echo "Generated test assets in $OUT_DIR:"
 ls -lh "$OUT_DIR"

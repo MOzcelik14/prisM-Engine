@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use media_codecs::{CodecRegistry, DecodedFrame, Decoder, register_builtin_decoders};
-use media_container::{Demuxer, Mp4Demuxer, SeekMode};
+use media_container::{Demuxer, MkvDemuxer, Mp4Demuxer, SeekMode};
 use media_core::{MediaError, MediaInfo, Result, StreamId, Timestamp};
 use media_io::MediaSource;
 
@@ -31,6 +31,21 @@ impl<S: MediaSource> MediaSession<Mp4Demuxer<S>> {
         let mut registry = CodecRegistry::new();
         register_builtin_decoders(&mut registry);
         Self::open_mp4(source, &registry)
+    }
+}
+
+impl<S: MediaSource> MediaSession<MkvDemuxer<S>> {
+    /// Opens a Matroska/`WebM` source using `registry` to instantiate decoders for supported streams.
+    pub fn open_mkv(source: S, registry: &CodecRegistry) -> Result<Self> {
+        let demuxer = MkvDemuxer::open(source)?;
+        Ok(Self::new(demuxer, registry))
+    }
+
+    /// Opens a Matroska/`WebM` source using the engine's built-in decoders (`prism-h264`, `prism-aac`, `prism-pcm`).
+    pub fn open_mkv_builtin(source: S) -> Result<Self> {
+        let mut registry = CodecRegistry::new();
+        register_builtin_decoders(&mut registry);
+        Self::open_mkv(source, &registry)
     }
 }
 
