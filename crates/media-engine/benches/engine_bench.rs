@@ -10,8 +10,8 @@ use std::time::Instant;
 use media_core::{FrameInfo, MediaType, TimeBase, Timestamp};
 use media_engine::MediaSession;
 use media_video::{
-    ColorRange, ColorSpace, PixelFormat, ScaleAlgorithm, VideoFrame, VideoFramePool,
-    scale_video_frame, yuv420p_to_rgba8,
+    ColorRange, ColorSpace, FramePool, PixelFormat, ScaleAlgorithm, VideoFrame, VideoFramePool,
+    scale_video_frame, scale_video_frame_pooled, yuv420p_to_rgba8, yuv420p_to_rgba8_pooled,
 };
 
 fn bench_op<F: FnMut()>(name: &str, iters: u32, mut f: F) {
@@ -55,10 +55,24 @@ fn main() {
         black_box(rgba);
     });
 
+    bench_op("1080p Yuv420p -> Rgba8 (Pooled)", 50, || {
+        let rgba = yuv420p_to_rgba8_pooled(&src_yuv, pool.as_ref()).expect("convert pooled");
+        black_box(&rgba);
+        pool.release(rgba);
+    });
+
     bench_op("1080p -> 540p Yuv420p Bilinear scale", 50, || {
         let scaled =
             scale_video_frame(&src_yuv, 960, 540, ScaleAlgorithm::Bilinear).expect("scale");
         black_box(scaled);
+    });
+
+    bench_op("1080p -> 540p Yuv420p Bilinear (Pooled)", 50, || {
+        let scaled =
+            scale_video_frame_pooled(&src_yuv, 960, 540, ScaleAlgorithm::Bilinear, pool.as_ref())
+                .expect("scale pooled");
+        black_box(&scaled);
+        pool.release(scaled);
     });
 
     bench_op("1080p -> 540p Yuv420p Bicubic scale", 25, || {

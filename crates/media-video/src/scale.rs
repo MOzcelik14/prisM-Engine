@@ -4,6 +4,9 @@ use media_core::{MediaError, Result};
 
 use crate::format::PixelFormat;
 use crate::frame::{Plane, VideoFrame};
+use crate::pool::FramePool;
+
+const PARALLEL_SCALE_PIXEL_THRESHOLD: usize = 64_000;
 
 /// Resampling filter used by [`scale_video_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -23,6 +26,19 @@ struct ScaleDims {
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LinearTap {
+    i0: usize,
+    i1: usize,
+    frac: f64,
+}
+
+#[derive(Clone, Copy)]
+struct CubicTap {
+    idx: [usize; 4],
+    w: [f64; 4],
 }
 
 /// Resizes `frame` to `(target_width, target_height)` using `algorithm`.
@@ -46,13 +62,57 @@ pub fn scale_video_frame(
     }
 
     let mut out = VideoFrame::allocate(target_width, target_height, frame.format, frame.info)?;
+    scale_video_frame_into(frame, &mut out, algorithm)?;
+    Ok(out)
+}
+
+/// Resizes `frame` to `(target_width, target_height)` into a [`VideoFrame`]
+/// acquired from `pool`.
+pub fn scale_video_frame_pooled(
+    frame: &VideoFrame,
+    target_width: u32,
+    target_height: u32,
+    algorithm: ScaleAlgorithm,
+    pool: &dyn FramePool,
+) -> Result<VideoFrame> {
+    if target_width == 0 || target_height == 0 {
+        return Err(MediaError::InvalidDimensions {
+            width: target_width,
+            height: target_height,
+        });
+    }
+    let mut out = pool.acquire(target_width, target_height, frame.format, frame.info)?;
+    scale_video_frame_into(frame, &mut out, algorithm)?;
+    Ok(out)
+}
+
+/// Resizes `frame` into an existing destination frame `out` without allocating a new buffer.
+pub fn scale_video_frame_into(
+    frame: &VideoFrame,
+    out: &mut VideoFrame,
+    algorithm: ScaleAlgorithm,
+) -> Result<()> {
+    if out.width == 0 || out.height == 0 {
+        return Err(MediaError::InvalidDimensions {
+            width: out.width,
+            height: out.height,
+        });
+    }
+    if out.format != frame.format {
+        return Err(MediaError::UnsupportedFormat(format!(
+            "scale_video_frame_into format mismatch: src={:?}, dst={:?}",
+            frame.format, out.format
+        )));
+    }
+
+    out.info = frame.info;
     out.color_space = frame.color_space;
     out.color_range = frame.color_range;
 
     let sw = frame.width as usize;
     let sh = frame.height as usize;
-    let dw = target_width as usize;
-    let dh = target_height as usize;
+    let dw = out.width as usize;
+    let dh = out.height as usize;
 
     match frame.format {
         PixelFormat::Rgba8 => {
@@ -85,6 +145,11 @@ pub fn scale_video_frame(
                 ));
             }
             let dst_planes = out.buffer.planes_mut();
+            if dst_planes.len() < 3 {
+                return Err(MediaError::InvalidData(
+                    "Yuv420p destination frame missing chroma planes".to_owned(),
+                ));
+            }
             let c_dims = ScaleDims {
                 src_w: sw.div_ceil(2),
                 src_h: sh.div_ceil(2),
@@ -112,14 +177,10 @@ pub fn scale_video_frame(
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[allow(clippy::cast_precision_loss)]
 fn scale_plane_channels<const CH: usize>(
     src: &Plane,
     dst: &mut Plane,
@@ -137,81 +198,233 @@ fn scale_plane_channels<const CH: usize>(
             "source plane smaller than declared dimensions".to_owned(),
         ));
     }
+    if dst.row_bytes() < dst_w * CH || dst.height() < dst_h {
+        return Err(MediaError::InvalidData(
+            "destination plane smaller than declared dimensions".to_owned(),
+        ));
+    }
 
     let src_stride = src.stride();
     let dst_stride = dst.stride();
     let src_data = src.data();
     let dst_data = dst.data_mut();
 
+    let workers = if dst_w.saturating_mul(dst_h) >= PARALLEL_SCALE_PIXEL_THRESHOLD {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(dst_h)
+    } else {
+        1
+    };
+
     match algo {
         ScaleAlgorithm::Nearest => {
-            for dy in 0..dst_h {
-                let src_row = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64)) - 0.5;
-                let sy = clamp_coord(src_row.round(), src_h);
-                let s_off = sy * src_stride;
-                let d_off = dy * dst_stride;
-                for dx in 0..dst_w {
-                    let src_col = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64)) - 0.5;
-                    let sx = clamp_coord(src_col.round(), src_w);
-                    let sp = s_off + sx * CH;
-                    let dp = d_off + dx * CH;
-                    dst_data[dp..dp + CH].copy_from_slice(&src_data[sp..sp + CH]);
-                }
-            }
+            let x_coords: Vec<usize> = (0..dst_w)
+                .map(|dx| {
+                    let pos = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64)) - 0.5;
+                    clamp_coord(pos.round(), src_w) * CH
+                })
+                .collect();
+            run_row_strips(
+                workers,
+                dst_h,
+                dst_stride,
+                dst_data,
+                |start_y, rows, out| {
+                    scale_nearest_rows::<CH>(
+                        start_y, rows, src_h, dst_h, src_stride, dst_stride, src_data, &x_coords,
+                        out,
+                    );
+                },
+            );
         }
         ScaleAlgorithm::Bilinear => {
-            for dy in 0..dst_h {
-                let src_row = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64)) - 0.5;
-                let (y0, y1, fy) = linear_taps(src_row, src_h);
-                let row0 = &src_data[y0 * src_stride..];
-                let row1 = &src_data[y1 * src_stride..];
-                let d_off = dy * dst_stride;
-
-                for dx in 0..dst_w {
-                    let src_col = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64)) - 0.5;
-                    let (x0, x1, fx) = linear_taps(src_col, src_w);
-                    let dp = d_off + dx * CH;
-                    for c in 0..CH {
-                        let p00 = f64::from(row0[x0 * CH + c]);
-                        let p10 = f64::from(row0[x1 * CH + c]);
-                        let p01 = f64::from(row1[x0 * CH + c]);
-                        let p11 = f64::from(row1[x1 * CH + c]);
-                        let top = p00 + (p10 - p00) * fx;
-                        let bot = p01 + (p11 - p01) * fx;
-                        let val = top + (bot - top) * fy;
-                        dst_data[dp + c] = val.round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
+            let x_taps: Vec<LinearTap> = (0..dst_w)
+                .map(|dx| {
+                    let pos = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64)) - 0.5;
+                    linear_taps(pos, src_w)
+                })
+                .collect();
+            run_row_strips(
+                workers,
+                dst_h,
+                dst_stride,
+                dst_data,
+                |start_y, rows, out| {
+                    scale_bilinear_rows::<CH>(
+                        start_y, rows, src_h, dst_h, src_stride, dst_stride, src_data, &x_taps, out,
+                    );
+                },
+            );
         }
         ScaleAlgorithm::Bicubic => {
-            for dy in 0..dst_h {
-                let src_row = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64)) - 0.5;
-                let (yi, wy) = cubic_taps(src_row, src_h);
-                let d_off = dy * dst_stride;
-
-                for dx in 0..dst_w {
-                    let src_col = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64)) - 0.5;
-                    let (xi, wx) = cubic_taps(src_col, src_w);
-                    let dp = d_off + dx * CH;
-                    for c in 0..CH {
-                        let mut acc = 0.0_f64;
-                        for j in 0..4 {
-                            let row = &src_data[yi[j] * src_stride..];
-                            let mut row_val = 0.0_f64;
-                            for i in 0..4 {
-                                row_val += wx[i] * f64::from(row[xi[i] * CH + c]);
-                            }
-                            acc += wy[j] * row_val;
-                        }
-                        dst_data[dp + c] = acc.round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
+            let x_taps: Vec<CubicTap> = (0..dst_w)
+                .map(|dx| {
+                    let pos = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64)) - 0.5;
+                    cubic_taps(pos, src_w)
+                })
+                .collect();
+            run_row_strips(
+                workers,
+                dst_h,
+                dst_stride,
+                dst_data,
+                |start_y, rows, out| {
+                    scale_bicubic_rows::<CH>(
+                        start_y, rows, src_h, dst_h, src_stride, dst_stride, src_data, &x_taps, out,
+                    );
+                },
+            );
         }
     }
 
     Ok(())
+}
+
+fn run_row_strips<F>(workers: usize, dst_h: usize, dst_stride: usize, dst_data: &mut [u8], f: F)
+where
+    F: Fn(usize, usize, &mut [u8]) + Sync,
+{
+    if workers <= 1 {
+        f(0, dst_h, dst_data);
+        return;
+    }
+
+    let rows_per_worker = dst_h.div_ceil(workers);
+    let chunk_bytes = rows_per_worker * dst_stride;
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, dst_chunk) in dst_data.chunks_mut(chunk_bytes).enumerate() {
+            let start_y = chunk_idx * rows_per_worker;
+            if start_y >= dst_h {
+                break;
+            }
+            let row_count = (dst_h - start_y).min(rows_per_worker);
+            let func = &f;
+            scope.spawn(move || {
+                func(start_y, row_count, dst_chunk);
+            });
+        }
+    });
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn scale_nearest_rows<const CH: usize>(
+    start_y: usize,
+    row_count: usize,
+    src_h: usize,
+    dst_h: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    src_data: &[u8],
+    x_offsets: &[usize],
+    dst_data: &mut [u8],
+) {
+    for local_y in 0..row_count {
+        let dy = start_y + local_y;
+        let src_row = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64)) - 0.5;
+        let sy = clamp_coord(src_row.round(), src_h);
+        let s_off = sy * src_stride;
+        let d_off = local_y * dst_stride;
+        for (dx, &sx_off) in x_offsets.iter().enumerate() {
+            let sp = s_off + sx_off;
+            let dp = d_off + dx * CH;
+            dst_data[dp..dp + CH].copy_from_slice(&src_data[sp..sp + CH]);
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
+fn scale_bilinear_rows<const CH: usize>(
+    start_y: usize,
+    row_count: usize,
+    src_h: usize,
+    dst_h: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    src_data: &[u8],
+    x_taps: &[LinearTap],
+    dst_data: &mut [u8],
+) {
+    for local_y in 0..row_count {
+        let dy = start_y + local_y;
+        let src_row = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64)) - 0.5;
+        let y_tap = linear_taps(src_row, src_h);
+        let row0 = &src_data[y_tap.i0 * src_stride..];
+        let row1 = &src_data[y_tap.i1 * src_stride..];
+        let d_off = local_y * dst_stride;
+
+        for (dx, tap) in x_taps.iter().enumerate() {
+            let dp = d_off + dx * CH;
+            let x0_off = tap.i0 * CH;
+            let x1_off = tap.i1 * CH;
+            for c in 0..CH {
+                let p00 = f64::from(row0[x0_off + c]);
+                let p10 = f64::from(row0[x1_off + c]);
+                let p01 = f64::from(row1[x0_off + c]);
+                let p11 = f64::from(row1[x1_off + c]);
+                let top = p00 + (p10 - p00) * tap.frac;
+                let bot = p01 + (p11 - p01) * tap.frac;
+                let val = top + (bot - top) * y_tap.frac;
+                dst_data[dp + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
+fn scale_bicubic_rows<const CH: usize>(
+    start_y: usize,
+    row_count: usize,
+    src_h: usize,
+    dst_h: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    src_data: &[u8],
+    x_taps: &[CubicTap],
+    dst_data: &mut [u8],
+) {
+    for local_y in 0..row_count {
+        let dy = start_y + local_y;
+        let src_row = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64)) - 0.5;
+        let y_tap = cubic_taps(src_row, src_h);
+        let rows = [
+            &src_data[y_tap.idx[0] * src_stride..],
+            &src_data[y_tap.idx[1] * src_stride..],
+            &src_data[y_tap.idx[2] * src_stride..],
+            &src_data[y_tap.idx[3] * src_stride..],
+        ];
+        let d_off = local_y * dst_stride;
+
+        for (dx, tap) in x_taps.iter().enumerate() {
+            let dp = d_off + dx * CH;
+            let xi0 = tap.idx[0] * CH;
+            let xi1 = tap.idx[1] * CH;
+            let xi2 = tap.idx[2] * CH;
+            let xi3 = tap.idx[3] * CH;
+            for c in 0..CH {
+                let mut acc = 0.0_f64;
+                for (j, row) in rows.iter().enumerate() {
+                    let row_val = tap.w[0] * f64::from(row[xi0 + c])
+                        + tap.w[1] * f64::from(row[xi1 + c])
+                        + tap.w[2] * f64::from(row[xi2 + c])
+                        + tap.w[3] * f64::from(row[xi3 + c]);
+                    acc += y_tap.w[j] * row_val;
+                }
+                dst_data[dp + c] = acc.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 #[allow(
@@ -230,19 +443,19 @@ fn clamp_coord(pos: f64, len: usize) -> usize {
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 #[inline]
-fn linear_taps(pos: f64, len: usize) -> (usize, usize, f64) {
+fn linear_taps(pos: f64, len: usize) -> LinearTap {
     let clamped = pos.clamp(0.0, (len - 1) as f64);
     let base = clamped.floor();
     #[allow(clippy::cast_sign_loss)]
     let i0 = (base as usize).min(len - 1);
     let i1 = (i0 + 1).min(len - 1);
     let frac = clamped - base;
-    (i0, i1, frac)
+    LinearTap { i0, i1, frac }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 #[inline]
-fn cubic_taps(pos: f64, len: usize) -> ([usize; 4], [f64; 4]) {
+fn cubic_taps(pos: f64, len: usize) -> CubicTap {
     let clamped = pos.clamp(0.0, (len - 1) as f64);
     let base = clamped.floor();
     let f = clamped - base;
@@ -259,7 +472,7 @@ fn cubic_taps(pos: f64, len: usize) -> ([usize; 4], [f64; 4]) {
         }
         w[n] = catmull_rom((k as f64) - f);
     }
-    (idx, w)
+    CubicTap { idx, w }
 }
 
 #[inline]

@@ -5,6 +5,9 @@ use media_core::{MediaError, Result};
 use crate::color::{ColorRange, ColorSpace};
 use crate::format::PixelFormat;
 use crate::frame::VideoFrame;
+use crate::pool::FramePool;
+
+const PARALLEL_PIXEL_THRESHOLD: usize = 128_000;
 
 /// Converts a [`PixelFormat::Yuv420p`] video frame into [`PixelFormat::Rgba8`].
 ///
@@ -12,11 +15,33 @@ use crate::frame::VideoFrame;
 /// unspecified) and `frame.color_range` (`Limited` / `Full`, defaulting to
 /// `Limited` when unspecified). Handles both even and odd frame dimensions.
 pub fn yuv420p_to_rgba8(frame: &VideoFrame) -> Result<VideoFrame> {
+    let mut out = VideoFrame::allocate(frame.width, frame.height, PixelFormat::Rgba8, frame.info)?;
+    yuv420p_to_rgba8_into(frame, &mut out)?;
+    Ok(out)
+}
+
+/// Converts a [`PixelFormat::Yuv420p`] video frame into an [`PixelFormat::Rgba8`] frame
+/// acquired from `pool`.
+pub fn yuv420p_to_rgba8_pooled(frame: &VideoFrame, pool: &dyn FramePool) -> Result<VideoFrame> {
+    let mut out = pool.acquire(frame.width, frame.height, PixelFormat::Rgba8, frame.info)?;
+    yuv420p_to_rgba8_into(frame, &mut out)?;
+    Ok(out)
+}
+
+/// Converts a [`PixelFormat::Yuv420p`] video frame into an existing [`PixelFormat::Rgba8`]
+/// destination frame `out` without allocating a new buffer.
+pub fn yuv420p_to_rgba8_into(frame: &VideoFrame, out: &mut VideoFrame) -> Result<()> {
     if frame.format != PixelFormat::Yuv420p {
         return Err(MediaError::UnsupportedFormat(format!(
             "yuv420p_to_rgba8 expected Yuv420p, got {:?}",
             frame.format
         )));
+    }
+    if out.format != PixelFormat::Rgba8 || out.width != frame.width || out.height != frame.height {
+        return Err(MediaError::InvalidDimensions {
+            width: out.width,
+            height: out.height,
+        });
     }
 
     let y_plane = frame
@@ -32,14 +57,39 @@ pub fn yuv420p_to_rgba8(frame: &VideoFrame) -> Result<VideoFrame> {
         .plane(2)
         .ok_or_else(|| MediaError::InvalidData("missing V plane".to_owned()))?;
 
-    let mut out = VideoFrame::allocate(frame.width, frame.height, PixelFormat::Rgba8, frame.info)?;
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+
+    if y_plane.height() < height || y_plane.row_bytes() < width {
+        return Err(MediaError::InvalidData(
+            "Y plane smaller than declared dimensions".to_owned(),
+        ));
+    }
+    if u_plane.height() < chroma_h || u_plane.row_bytes() < chroma_w {
+        return Err(MediaError::InvalidData(
+            "U plane smaller than declared dimensions".to_owned(),
+        ));
+    }
+    if v_plane.height() < chroma_h || v_plane.row_bytes() < chroma_w {
+        return Err(MediaError::InvalidData(
+            "V plane smaller than declared dimensions".to_owned(),
+        ));
+    }
+
+    out.info = frame.info;
     out.color_space = ColorSpace::Srgb;
     out.color_range = ColorRange::Full;
 
-    let width = frame.width as usize;
-    let height = frame.height as usize;
-
     let coeffs = ColorCoeffs::from_metadata(frame.color_space, frame.color_range);
+
+    let y_stride = y_plane.stride();
+    let u_stride = u_plane.stride();
+    let v_stride = v_plane.stride();
+    let y_data = y_plane.data();
+    let u_data = u_plane.data();
+    let v_data = v_plane.data();
 
     let dst_plane = out
         .buffer
@@ -49,24 +99,99 @@ pub fn yuv420p_to_rgba8(frame: &VideoFrame) -> Result<VideoFrame> {
     let dst_stride = dst_plane.stride();
     let dst_data = dst_plane.data_mut();
 
-    for row in 0..height {
-        let y_row = y_plane
-            .row(row)
-            .ok_or_else(|| MediaError::InvalidData("Y plane height mismatch".to_owned()))?;
-        let u_row = u_plane
-            .row(row / 2)
-            .ok_or_else(|| MediaError::InvalidData("U plane height mismatch".to_owned()))?;
-        let v_row = v_plane
-            .row(row / 2)
-            .ok_or_else(|| MediaError::InvalidData("V plane height mismatch".to_owned()))?;
+    let workers = if width.saturating_mul(height) >= PARALLEL_PIXEL_THRESHOLD {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(height)
+    } else {
+        1
+    };
 
-        let dst_row = &mut dst_data[row * dst_stride..row * dst_stride + width * 4];
+    if workers <= 1 {
+        convert_rows(
+            0, height, width, coeffs, y_data, y_stride, u_data, u_stride, v_data, v_stride,
+            dst_data, dst_stride,
+        );
+        return Ok(());
+    }
 
-        for col in 0..width {
+    let rows_per_worker = height.div_ceil(workers);
+    let chunk_bytes = rows_per_worker * dst_stride;
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, dst_chunk) in dst_data.chunks_mut(chunk_bytes).enumerate() {
+            let start_row = chunk_idx * rows_per_worker;
+            if start_row >= height {
+                break;
+            }
+            let row_count = (height - start_row).min(rows_per_worker);
+            scope.spawn(move || {
+                convert_rows(
+                    start_row, row_count, width, coeffs, y_data, y_stride, u_data, u_stride,
+                    v_data, v_stride, dst_chunk, dst_stride,
+                );
+            });
+        }
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_rows(
+    start_row: usize,
+    row_count: usize,
+    width: usize,
+    coeffs: ColorCoeffs,
+    y_data: &[u8],
+    y_stride: usize,
+    u_data: &[u8],
+    u_stride: usize,
+    v_data: &[u8],
+    v_stride: usize,
+    dst_data: &mut [u8],
+    dst_stride: usize,
+) {
+    let pairs = width / 2;
+    let has_odd_tail = (width & 1) != 0;
+
+    for local_row in 0..row_count {
+        let row = start_row + local_row;
+        let y_row = &y_data[row * y_stride..row * y_stride + width];
+        let c_row = row / 2;
+        let u_row = &u_data[c_row * u_stride..];
+        let v_row = &v_data[c_row * v_stride..];
+        let dst_row = &mut dst_data[local_row * dst_stride..local_row * dst_stride + width * 4];
+
+        // Process 2 luma pixels per shared chroma sample to halve chroma loads and matrix multiplies.
+        for pair in 0..pairs {
+            let cb = i32::from(u_row[pair]) - 128;
+            let cr = i32::from(v_row[pair]) - 128;
+            let r_chroma = coeffs.cr_to_r * cr + 512;
+            let g_chroma = coeffs.cb_to_g * cb + coeffs.cr_to_g * cr + 512;
+            let b_chroma = coeffs.cb_to_b * cb + 512;
+
+            let col0 = pair * 2;
+            let cy0 = (i32::from(y_row[col0]) - coeffs.y_offset) * coeffs.y_scale;
+            let cy1 = (i32::from(y_row[col0 + 1]) - coeffs.y_offset) * coeffs.y_scale;
+
+            let px0 = col0 * 4;
+            dst_row[px0] = clamp_u8((cy0 + r_chroma) >> 10);
+            dst_row[px0 + 1] = clamp_u8((cy0 + g_chroma) >> 10);
+            dst_row[px0 + 2] = clamp_u8((cy0 + b_chroma) >> 10);
+            dst_row[px0 + 3] = 255;
+
+            dst_row[px0 + 4] = clamp_u8((cy1 + r_chroma) >> 10);
+            dst_row[px0 + 5] = clamp_u8((cy1 + g_chroma) >> 10);
+            dst_row[px0 + 6] = clamp_u8((cy1 + b_chroma) >> 10);
+            dst_row[px0 + 7] = 255;
+        }
+
+        if has_odd_tail {
+            let col = pairs * 2;
             let y_val = i32::from(y_row[col]);
-            let u_val = i32::from(u_row[col / 2]);
-            let v_val = i32::from(v_row[col / 2]);
-
+            let u_val = i32::from(u_row[pairs]);
+            let v_val = i32::from(v_row[pairs]);
             let (red, green, blue) = coeffs.yuv_to_rgb(y_val, u_val, v_val);
             let px = col * 4;
             dst_row[px] = red;
@@ -75,8 +200,6 @@ pub fn yuv420p_to_rgba8(frame: &VideoFrame) -> Result<VideoFrame> {
             dst_row[px + 3] = 255;
         }
     }
-
-    Ok(out)
 }
 
 #[derive(Clone, Copy)]
