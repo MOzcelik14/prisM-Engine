@@ -71,8 +71,8 @@ Before enabling `prisM. Engine` behind `triM.`'s backend trait (strangler patter
 
 **Exit Criteria:** Measurable throughput and memory-churn improvements over Phase 3/4 baselines tracked in CI/benchmarks.
 
-## Phase 7 — Full Application Integration
-- Full integration with **triM.** (playback, scrubbing, proxies/thumbnails/waveforms, export), **steM.**, and **beaM.**
-- Hardware-accelerated backends via `CodecRegistry` (and `media-ffi` where justified)
+## Phase 7 — Full Application Integration (In Progress)
+- [x] Initial `feat/prism-engine-integration` branches opened and verified for **triM.** (`trim-media` native probe + frame decode with FFmpeg fallback), **steM.** (`stem-audio` `WindowedSinc` resampler + AAC-LC M4A pipeline), and **beaM.** (`beam-media` pooled `Rgba8` scaler + `FrameUploadView` GPU handoff)
+- [ ] Full migration of **triM.** export/playback/proxy paths and hardware-accelerated backends via `CodecRegistry` (and `media-ffi` where justified)
 
 **Exit Criteria:** **triM.** runs end-to-end editing workflows on supported formats with zero runtime FFmpeg dependency.

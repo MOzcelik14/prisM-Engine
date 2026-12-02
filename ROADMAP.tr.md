@@ -71,8 +71,8 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 **Çıkış Kriteri:** Faz 3/4 temel ölçütlerine göre ölçülebilir hız ve bellek tahsisi iyileşmesi sağlanır.
 
-## Faz 7 — Tam Uygulama Entegrasyonu
-- **triM.** (oynatma, scrubbing, proxy/küçük resim/dalga formu, dışa aktarım), **steM.** ve **beaM.** ile tam entegrasyon
-- `CodecRegistry` (ve gerekçelendirildiğinde `media-ffi`) üzerinden donanım hızlandırmalı arka uçlar
+## Faz 7 — Tam Uygulama Entegrasyonu (Devam Ediyor)
+- [x] **triM.** (`trim-media` yerel analiz + FFmpeg fallback'li kare çözme), **steM.** (`stem-audio` `WindowedSinc` yeniden örnekleme + AAC-LC M4A boru hattı) ve **beaM.** (`beam-media` havuzlu `Rgba8` ölçekleyici + `FrameUploadView` GPU aktarımı) için `feat/prism-engine-integration` branch'leri açıldı ve doğrulandı
+- [ ] **triM.** dışa aktarım/oynatma/proxy yollarının tam geçişi ve `CodecRegistry` (gerektiğinde `media-ffi`) üzerinden donanım hızlandırmalı arka uçlar
 
 **Çıkış Kriteri:** **triM.** desteklenen formatlarda sıfır çalışma zamanı FFmpeg bağımlılığı ile uçtan uca kurgu iş akışlarını çalıştırır.
