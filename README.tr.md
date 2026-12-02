@@ -1,9 +1,13 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
+<p align="center">
+  <img src="assets/prism-engine-logo.svg" alt="prisM. Engine Logo" width="160" />
+</p>
+
 # prisM. Engine
 
-> **Durum: Deneysel (Faz 0 — Temel Altyapı).**  
-> **prisM. Engine** erken mimari kurulum aşamasındadır ve **üretim (production) kullanımına hazır değildir**. Demuxer, decoder ve encoder bileşenleri henüz geliştirilmemiştir.
+> **Durum: Aktif Geliştirme (Faz 0–6 Tamamlandı, Faz 7 Devam Ediyor).**  
+> **prisM. Engine** artık yerel MP4/MOV/fMP4/MKV demuxing, H.264 (Baseline/Main/High) & AAC-LC/PCM çözme/kodlama, A/V senkronizasyonu ve sıfır-kopya GPU düzlem aktarımını desteklemekte olup `triM`, `steM` ve `beaM` entegrasyonları sürmektedir.
 
 **prisM. Engine**, yüksek performanslı medya işleme için tasarlanmış modüler ve bağımsız bir multimedya motorudur. Öncelikli olarak Rust ile geliştirilmekte olup, **prisM Suite** ekosistemindeki uygulamalar (**triM** — video kurgu, **steM** — ses prodüksiyonu, **beaM** — görüntü işleme) için ortak medya altyapısını sağlamak üzere tasarlanmıştır; uygulamaya özgü iş mantığından tamamen bağımsızdır.
 

@@ -1,9 +1,13 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
+<p align="center">
+  <img src="assets/prism-engine-logo.svg" alt="prisM. Engine Logo" width="160" />
+</p>
+
 # prisM. Engine
 
-> **Status: Experimental (Phase 0 — Foundation).**  
-> **prisM. Engine** is in early architectural initialization and is **not** production-ready. Demuxers, decoders, and encoders are not yet implemented.
+> **Status: Active Development (Phases 0–6 Complete, Phase 7 In Progress).**  
+> **prisM. Engine** now powers native MP4/MOV/fMP4/MKV demuxing, H.264 (Baseline/Main/High) & AAC-LC/PCM decoding/encoding, A/V sync, and zero-copy GPU plane handoff, with `triM`, `steM`, and `beaM` integration underway.
 
 **prisM. Engine** is a modular, independent multimedia engine designed for high-performance media processing. It is being built primarily in Rust to serve as the shared media infrastructure for the **prisM Suite** ecosystem (including **triM** for video editing, **steM** for audio production, and **beaM** for image processing), while remaining strictly decoupled from application-specific business logic.
 
