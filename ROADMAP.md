@@ -56,10 +56,10 @@ Before enabling `prisM. Engine` behind `triM.`'s backend trait (strangler patter
 
 ---
 
-## Phase 5 — Encoding & Muxing (Export Path — In Progress)
+## Phase 5 — Encoding & Muxing (Export Path — Complete)
 - [x] ISO BMFF `Mp4Muxer`, `remux_to_mp4` / `remux_path_to_mp4`, and `prism_tool` CLI example
-- [x] Native `Encoder` pipeline: `H264Encoder` (Baseline `I_PCM` lossless + `I_16x16` CAVLC with `avcC`), `PcmEncoder` (`sowt`/`U8`/`I16`/`I32`/`F32`), and `CodecRegistry::register_builtin_encoders`
-- [ ] Native `AAC` encoder, bitrate/CRF rate control, cancellation hooks, and metadata preservation
+- [x] Native `Encoder` pipeline: `H264Encoder` (Baseline `I_PCM` lossless + `I_16x16` CAVLC with `avcC`), `AacEncoder` (AAC-LC `SCE`/`CPE` with `AudioSpecificConfig`), `PcmEncoder`, and `CodecRegistry::register_builtin_encoders`
+- [x] High-level `ExportSession` with QP/quality control, cooperative `CancellationToken` hooks, and stream metadata preservation
 
 **Exit Criteria:** Exported MP4 files are playable and pass container/bitstream validation without errors; mid-export cancellation cleans up resources deterministically.
 

@@ -394,6 +394,46 @@ pub fn imdct_fast(spec: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Computes ISO/IEC 14496-3 forward MDCT for `N = samples.len()` (`2048` or `256`)
+/// windowed time-domain samples, producing `M = N / 2` (`1024` or `128`) spectral coefficients.
+#[allow(clippy::cast_precision_loss)]
+pub fn mdct_fast(samples: &[f64], out: &mut [f64]) {
+    let full_len = samples.len();
+    let half_len = full_len / 2;
+    let quad_len = full_len / 4;
+    debug_assert_eq!(out.len(), half_len);
+    debug_assert!(quad_len.is_power_of_two());
+
+    let sign_flip = if quad_len % 2 == 0 { 1.0 } else { -1.0 };
+    let two_pi_over_n = (2.0 * PI) / (full_len as f64);
+    let n0_shift = (quad_len as f64) + 0.5;
+
+    let mut re = vec![0.0_f64; quad_len];
+    let mut im = vec![0.0_f64; quad_len];
+    for r in 0..quad_len {
+        let y_re = samples[2 * r] - samples[2 * quad_len - 1 - 2 * r];
+        let y_im = samples[2 * quad_len + 2 * r] + samples[full_len - 1 - 2 * r];
+        let ang = -two_pi_over_n * (r as f64);
+        let (sin_v, cos_v) = ang.sin_cos();
+        // Transpose of (re*cos - im*sin, re*sin + im*cos) -> conjugate rotation, then conjugate for IFFT
+        re[r] = y_re * cos_v + y_im * sin_v;
+        im[r] = -(-y_re * sin_v + y_im * cos_v);
+    }
+
+    fft_radix2(&mut re, &mut im);
+
+    for k in 0..quad_len {
+        let ang = -two_pi_over_n * n0_shift * (2.0 * (k as f64) + 0.5);
+        let (sin_v, cos_v) = ang.sin_cos();
+        let fft_re = re[k];
+        let fft_im = -im[k];
+        let even_val = fft_re * cos_v + fft_im * sin_v;
+        let odd_val = sign_flip * (-fft_re * sin_v + fft_im * cos_v);
+        out[2 * k] = 2.0 * even_val;
+        out[half_len - 1 - 2 * k] = 2.0 * odd_val;
+    }
+}
+
 fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     let mut j = 0_usize;

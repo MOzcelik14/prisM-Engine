@@ -5,15 +5,15 @@ use std::io::Cursor;
 
 use media_audio::{AudioFrame, ChannelLayout, SampleFormat, SampleLayout};
 use media_codecs::{
-    CodecRegistry, DecodedFrame, Decoder, Encoder, H264Encoder, H264EncoderConfig, PcmEncoder,
-    h264::H264Decoder, register_builtin_encoders,
+    AacDecoder, AacEncoder, AacEncoderConfig, CodecRegistry, DecodedFrame, Decoder, Encoder,
+    H264Encoder, H264EncoderConfig, PcmEncoder, h264::H264Decoder, register_builtin_encoders,
 };
 use media_container::{Mp4Muxer, Muxer};
 use media_core::{
-    AudioParameters, CodecId, CodecParameters, FrameInfo, MediaType, Metadata, Stream, StreamId,
-    TimeBase,
+    AudioParameters, CodecId, CodecParameters, FrameInfo, MediaError, MediaType, Metadata, Stream,
+    StreamId, TimeBase,
 };
-use media_engine::MediaSession;
+use media_engine::{CancellationToken, ExportConfig, ExportSession, MediaSession};
 use media_io::MemorySource;
 use media_video::{PixelFormat, VideoFrame};
 
@@ -243,4 +243,130 @@ fn end_to_end_encode_and_mux_mp4_roundtrip() {
     }
     assert_eq!(decoded_video, 4);
     assert_eq!(decoded_audio, 4);
+}
+
+#[test]
+fn aac_encoder_to_decoder_sine_roundtrip() {
+    let mut registry = CodecRegistry::new();
+    register_builtin_encoders(&mut registry);
+    assert!(registry.supports_encoder(&CodecId::Aac));
+
+    let sample_rate = 48_000_u32;
+    let tb = TimeBase::new(1, sample_rate).expect("tb");
+    let mut enc = AacEncoder::new(AacEncoderConfig::new(sample_rate, 2)).expect("aac enc");
+    let params = enc.codec_parameters();
+    let mut dec = AacDecoder::new(&params).expect("aac dec");
+
+    // Feed 3 frames (3072 samples) of 440 Hz stereo sine wave
+    for frame_idx in 0..3_i64 {
+        let mut info = FrameInfo::new(tb);
+        info.pts = Some(frame_idx * 1024);
+        info.duration = Some(1024);
+        let mut af = AudioFrame::allocate(
+            sample_rate,
+            ChannelLayout::Stereo,
+            SampleFormat::F32,
+            SampleLayout::Planar,
+            1024,
+            info,
+        )
+        .expect("af");
+        for ch in 0..2 {
+            let plane = &mut af.buffer.planes_mut()[ch];
+            for (i, chunk) in plane.chunks_exact_mut(4).enumerate() {
+                let n =
+                    u16::try_from(frame_idx * 1024 + i64::try_from(i).unwrap_or(0)).unwrap_or(0);
+                let t = f32::from(n) / 48_000.0_f32;
+                let val = 0.4_f32 * (2.0_f32 * std::f32::consts::PI * 440.0_f32 * t).sin();
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        enc.send_frame(&DecodedFrame::Audio(af)).expect("enc send");
+        let pkt = enc.receive_packet().expect("enc pkt");
+        dec.send_packet(&pkt).expect("dec send");
+    }
+    enc.flush().expect("enc flush");
+    dec.flush().expect("dec flush");
+
+    let mut total_energy = 0.0_f64;
+    let mut decoded_frames = 0_usize;
+    while let Ok(DecodedFrame::Audio(out)) = dec.receive_frame() {
+        assert_eq!(out.sample_rate, sample_rate);
+        assert_eq!(out.num_samples, 1024);
+        let p0 = out.buffer.plane(0).expect("ch0");
+        for chunk in p0.chunks_exact(4) {
+            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            assert!(s.is_finite());
+            total_energy += f64::from(s) * f64::from(s);
+        }
+        decoded_frames += 1;
+    }
+    assert_eq!(decoded_frames, 3);
+    assert!(
+        total_energy > 1.0,
+        "expected non-silent decoded sine energy, got {total_energy}"
+    );
+}
+
+#[test]
+fn export_session_h264_aac_mp4_roundtrip_and_cancel() {
+    let mut cfg = ExportConfig::new(32, 32, 30, 1);
+    cfg.video.qp = 20;
+    cfg.audio = Some(AacEncoderConfig::new(48_000, 2));
+
+    let mut buf = Cursor::new(Vec::new());
+    let mut session = ExportSession::new(&mut buf, cfg.clone()).expect("export session");
+    let v_tb = TimeBase::new(1, 30).expect("v_tb");
+    let a_tb = TimeBase::new(1, 48_000).expect("a_tb");
+
+    for idx in 0..3_i64 {
+        let mut v_info = FrameInfo::new(v_tb);
+        v_info.pts = Some(idx);
+        v_info.duration = Some(1);
+        let vf = make_gradient_yuv420p(32, 32, u8::try_from(idx * 23).unwrap_or(0), v_info);
+        session.push_video(&vf, None).expect("push video");
+
+        let mut a_info = FrameInfo::new(a_tb);
+        a_info.pts = Some(idx * 1024);
+        a_info.duration = Some(1024);
+        let af = AudioFrame::allocate(
+            48_000,
+            ChannelLayout::Stereo,
+            SampleFormat::F32,
+            SampleLayout::Planar,
+            1024,
+            a_info,
+        )
+        .expect("af");
+        session.push_audio(&af, None).expect("push audio");
+    }
+
+    let stats = session.finish(None).expect("finish");
+    assert_eq!(stats.video_packets, 3);
+    assert_eq!(stats.audio_packets, 3);
+
+    let mp4_bytes = buf.into_inner();
+    let mut dec_session =
+        MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4_bytes)).expect("open exported");
+    let mut v_count = 0_usize;
+    let mut a_count = 0_usize;
+    while let Ok((_, frame)) = dec_session.next_frame() {
+        match frame {
+            DecodedFrame::Video(_) => v_count += 1,
+            DecodedFrame::Audio(_) => a_count += 1,
+        }
+    }
+    assert_eq!(v_count, 3);
+    assert_eq!(a_count, 3);
+
+    // Verify cooperative cancellation aborts deterministically
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut cancel_buf = Cursor::new(Vec::new());
+    let mut cancel_session = ExportSession::new(&mut cancel_buf, cfg).expect("cancel session");
+    let vf = make_gradient_yuv420p(32, 32, 0, FrameInfo::new(v_tb));
+    let err = cancel_session
+        .push_video(&vf, Some(&cancel))
+        .expect_err("cancelled export should fail");
+    assert!(matches!(err, MediaError::Cancelled));
 }

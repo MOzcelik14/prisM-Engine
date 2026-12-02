@@ -6,12 +6,14 @@
 
 pub mod cancel;
 pub mod clock;
+pub mod export;
 pub mod remux;
 pub mod session;
 pub mod sync;
 
 pub use cancel::CancellationToken;
 pub use clock::{ClockSource, MediaClock, PlaybackState};
+pub use export::{ExportConfig, ExportSession, ExportStats};
 pub use remux::{RemuxStats, remux_path_to_mp4, remux_to_mp4};
 pub use session::MediaSession;
 pub use sync::{PlaybackController, SyncConfig, VideoStep};

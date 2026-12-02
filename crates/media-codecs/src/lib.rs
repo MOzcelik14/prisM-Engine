@@ -12,7 +12,7 @@ pub mod h264;
 pub mod pcm;
 pub mod registry;
 
-pub use aac::AacDecoder;
+pub use aac::{AacDecoder, AacEncoder, AacEncoderConfig};
 pub use decoder::{DecodedFrame, Decoder};
 pub use encoder::Encoder;
 pub use h264::{H264Encoder, H264EncoderConfig, register_builtin_decoders};
@@ -21,7 +21,7 @@ pub use registry::{
     CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory, EncoderFactory,
 };
 
-/// Registers built-in native encoders (`prism-h264-enc`, `prism-pcm-enc`) into `registry`.
+/// Registers built-in native encoders (`prism-h264-enc`, `prism-aac-enc`, `prism-pcm-enc`) into `registry`.
 pub fn register_builtin_encoders(registry: &mut CodecRegistry) {
     registry.register_encoder(
         CodecDescriptor {
@@ -34,6 +34,18 @@ pub fn register_builtin_encoders(registry: &mut CodecRegistry) {
             },
         },
         Box::new(|params| Ok(Box::new(H264Encoder::from_codec_parameters(params)?))),
+    );
+    registry.register_encoder(
+        CodecDescriptor {
+            codec_id: media_core::CodecId::Aac,
+            implementation_name: "prism-aac-enc",
+            capabilities: CodecCapabilities {
+                decode: false,
+                encode: true,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(AacEncoder::from_codec_parameters(params)?))),
     );
     registry.register_encoder(
         CodecDescriptor {

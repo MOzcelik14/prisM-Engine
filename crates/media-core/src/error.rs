@@ -46,6 +46,8 @@ pub enum MediaError {
     EndOfStream,
     /// Codec-level decoding or encoding failure.
     CodecError(String),
+    /// Operation was aborted via a cooperative cancellation token.
+    Cancelled,
     /// Seek target lies outside the valid bounds of the media source.
     SeekOutOfBounds {
         /// Requested byte offset.
@@ -95,6 +97,7 @@ impl fmt::Display for MediaError {
             Self::NeedMoreData => write!(f, "more input data required"),
             Self::EndOfStream => write!(f, "end of stream"),
             Self::CodecError(msg) => write!(f, "codec error: {msg}"),
+            Self::Cancelled => write!(f, "operation cancelled"),
             Self::SeekOutOfBounds { offset, length } => match length {
                 Some(len) => write!(f, "seek offset {offset} out of bounds (length {len})"),
                 None => write!(f, "seek offset {offset} out of bounds"),
