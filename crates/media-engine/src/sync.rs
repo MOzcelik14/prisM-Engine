@@ -1,6 +1,7 @@
 //! Audio/video synchronization controller, frame queues, and late-frame dropping.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::Duration;
 
 use media_audio::AudioFrame;
@@ -9,7 +10,7 @@ use media_container::{Demuxer, MkvDemuxer, Mp4Demuxer};
 use media_core::{
     FrameInfo, MediaError, MediaInfo, MediaType, Result, StreamId, TimeBase, Timestamp,
 };
-use media_io::MediaSource;
+use media_io::{FileSource, MediaSource};
 use media_video::VideoFrame;
 
 use crate::cancel::CancellationToken;
@@ -89,6 +90,24 @@ impl<S: MediaSource> PlaybackController<MkvDemuxer<S>> {
     pub fn open_mkv_builtin(source: S, config: SyncConfig) -> Result<Self> {
         let session = MediaSession::open_mkv_builtin(source)?;
         Ok(Self::new(session, config))
+    }
+}
+
+impl PlaybackController<Box<dyn Demuxer>> {
+    /// Auto-detects the container format of `source` and returns a [`PlaybackController`]
+    /// backed by built-in decoders.
+    pub fn open_auto_builtin<S: MediaSource + 'static>(
+        source: S,
+        config: SyncConfig,
+    ) -> Result<Self> {
+        let session = MediaSession::open_auto_builtin(source)?;
+        Ok(Self::new(session, config))
+    }
+
+    /// Opens a local file at `path` by auto-detecting its container and attaching built-in decoders.
+    pub fn open_path_builtin(path: impl AsRef<Path>, config: SyncConfig) -> Result<Self> {
+        let file = FileSource::open(path)?;
+        Self::open_auto_builtin(file, config)
     }
 }
 

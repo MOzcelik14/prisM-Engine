@@ -8,9 +8,11 @@ use std::path::Path;
 
 use media_audio::SampleFormat;
 use media_codecs::DecodedFrame;
-use media_container::{Demuxer, MkvDemuxer, Mp4Muxer, Muxer};
+use media_container::{Demuxer, MkvDemuxer, Mp4Muxer, Muxer, open_demuxer};
 use media_core::{CodecId, MediaError, Timestamp};
-use media_engine::{MediaSession, PlaybackController, SyncConfig, VideoStep};
+use media_engine::{
+    ClockSource, MediaSession, PlaybackController, SyncConfig, VideoStep, remux_to_mp4,
+};
 use media_io::{FileSource, MemorySource};
 
 fn asset_path(name: &str) -> std::path::PathBuf {
@@ -641,6 +643,65 @@ fn real_mkv_to_mp4_remux_roundtrip_and_decode() {
         (1..=8).contains(&tail_v),
         "unexpected post-seek count in remuxed MP4: {tail_v}"
     );
+}
+
+#[test]
+fn real_open_path_auto_and_remux_helper() {
+    assert!(matches!(
+        open_demuxer(MemorySource::from_slice(b"not a container format")),
+        Err(MediaError::UnsupportedFormat(_))
+    ));
+
+    let checks = [
+        ("synth_64x64_high_default.mp4", "mp4", 8_usize),
+        ("synth_64x64_h264_aac.mkv", "matroska", 8_usize),
+        ("synth_64x64_h264_pcm.mov", "mov", 5_usize),
+    ];
+    for (filename, expected_fmt, expected_v) in checks {
+        let path = asset_path(filename);
+        if !path.exists() {
+            continue;
+        }
+        let mut session = MediaSession::open_path_builtin(&path).unwrap();
+        assert_eq!(session.media_info().format_name, expected_fmt);
+        let mut v_count = 0_usize;
+        loop {
+            match session.next_frame() {
+                Ok((_id, DecodedFrame::Video(_))) => v_count += 1,
+                Ok(_) => {}
+                Err(MediaError::EndOfStream) => break,
+                Err(e) => panic!("auto path decode failed on {filename}: {e}"),
+            }
+        }
+        assert_eq!(v_count, expected_v, "unexpected video count on {filename}");
+    }
+
+    let mkv_path = asset_path("synth_64x64_h264_aac.mkv");
+    if mkv_path.exists() {
+        let ctrl = PlaybackController::open_path_builtin(&mkv_path, SyncConfig::default()).unwrap();
+        assert_eq!(ctrl.clock().source(), ClockSource::Audio);
+
+        let mut src_demuxer = open_demuxer(FileSource::open(&mkv_path).unwrap()).unwrap();
+        let mut out_buf = Cursor::new(Vec::new());
+        let stats = remux_to_mp4(&mut src_demuxer, &mut out_buf).unwrap();
+        assert_eq!(stats.streams, 2);
+        assert!(stats.packets > 8);
+        assert!(stats.bytes > 0);
+
+        let mut session =
+            MediaSession::open_auto_builtin(MemorySource::from_vec(out_buf.into_inner())).unwrap();
+        assert_eq!(session.media_info().format_name, "mp4");
+        let mut v_count = 0_usize;
+        loop {
+            match session.next_frame() {
+                Ok((_id, DecodedFrame::Video(_))) => v_count += 1,
+                Ok(_) => {}
+                Err(MediaError::EndOfStream) => break,
+                Err(e) => panic!("decode failed on remuxed buffer: {e}"),
+            }
+        }
+        assert_eq!(v_count, 8);
+    }
 }
 
 fn y_psnr(data: &[u8], stride: usize, ref_y: &[u8]) -> f64 {

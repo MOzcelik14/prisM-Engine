@@ -1,4 +1,11 @@
-//! Container format probing types.
+//! Container format probing and automatic demuxer dispatch.
+
+use media_core::{MediaError, Result};
+use media_io::MediaSource;
+
+use crate::demuxer::Demuxer;
+use crate::mkv::MkvDemuxer;
+use crate::mp4::Mp4Demuxer;
 
 /// Confidence level of a container format probe against header bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,5 +82,42 @@ pub fn probe_container(header: &[u8]) -> ProbeResult {
         mkv
     } else {
         mp4
+    }
+}
+
+/// Probes `source` and opens the matching concrete [`Demuxer`] (`Mp4Demuxer` or `MkvDemuxer`).
+pub fn open_demuxer<S: MediaSource + 'static>(mut source: S) -> Result<Box<dyn Demuxer>> {
+    if !source.is_seekable() {
+        return Err(MediaError::UnsupportedFormat(
+            "auto container open requires a seekable MediaSource".to_owned(),
+        ));
+    }
+
+    source.seek_to(0)?;
+    let mut header = [0_u8; 64];
+    let mut total = 0_usize;
+    while total < header.len() {
+        match source.read(&mut header[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(MediaError::from(err)),
+        }
+    }
+    source.seek_to(0)?;
+
+    let probed = probe_container(&header[..total]);
+    if probed.confidence == ProbeConfidence::None {
+        return Err(MediaError::UnsupportedFormat(
+            "unrecognized container format".to_owned(),
+        ));
+    }
+
+    match probed.format_name {
+        "mp4" | "mov" => Ok(Box::new(Mp4Demuxer::open(source)?)),
+        "matroska" | "webm" => Ok(Box::new(MkvDemuxer::open(source)?)),
+        other => Err(MediaError::UnsupportedFormat(format!(
+            "unsupported container format: {other}"
+        ))),
     }
 }

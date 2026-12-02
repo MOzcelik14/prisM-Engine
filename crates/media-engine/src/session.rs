@@ -1,11 +1,12 @@
 //! Unified [`MediaSession`] tying demuxing, decoding, seeking, and cancellation together.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 
 use media_codecs::{CodecRegistry, DecodedFrame, Decoder, register_builtin_decoders};
-use media_container::{Demuxer, MkvDemuxer, Mp4Demuxer, SeekMode};
+use media_container::{Demuxer, MkvDemuxer, Mp4Demuxer, SeekMode, open_demuxer};
 use media_core::{MediaError, MediaInfo, Result, StreamId, Timestamp};
-use media_io::MediaSource;
+use media_io::{FileSource, MediaSource};
 
 use crate::cancel::CancellationToken;
 
@@ -46,6 +47,30 @@ impl<S: MediaSource> MediaSession<MkvDemuxer<S>> {
         let mut registry = CodecRegistry::new();
         register_builtin_decoders(&mut registry);
         Self::open_mkv(source, &registry)
+    }
+}
+
+impl MediaSession<Box<dyn Demuxer>> {
+    /// Automatically detects the container format of `source` and initializes decoders from `registry`.
+    pub fn open_auto<S: MediaSource + 'static>(
+        source: S,
+        registry: &CodecRegistry,
+    ) -> Result<Self> {
+        let demuxer = open_demuxer(source)?;
+        Ok(Self::new(demuxer, registry))
+    }
+
+    /// Automatically detects the container format of `source` and uses built-in decoders.
+    pub fn open_auto_builtin<S: MediaSource + 'static>(source: S) -> Result<Self> {
+        let mut registry = CodecRegistry::new();
+        register_builtin_decoders(&mut registry);
+        Self::open_auto(source, &registry)
+    }
+
+    /// Opens a local file at `path` by auto-detecting its container and attaching built-in decoders.
+    pub fn open_path_builtin(path: impl AsRef<Path>) -> Result<Self> {
+        let file = FileSource::open(path)?;
+        Self::open_auto_builtin(file)
     }
 }
 

@@ -27,3 +27,21 @@ pub trait Demuxer: Send {
     /// Seeks the container to `timestamp` on `stream_id` according to `mode`.
     fn seek(&mut self, stream_id: StreamId, timestamp: Timestamp, mode: SeekMode) -> Result<()>;
 }
+
+impl Demuxer for Box<dyn Demuxer> {
+    fn format_name(&self) -> &str {
+        self.as_ref().format_name()
+    }
+
+    fn media_info(&self) -> &MediaInfo {
+        self.as_ref().media_info()
+    }
+
+    fn next_packet(&mut self) -> Result<Packet> {
+        self.as_mut().next_packet()
+    }
+
+    fn seek(&mut self, stream_id: StreamId, timestamp: Timestamp, mode: SeekMode) -> Result<()> {
+        self.as_mut().seek(stream_id, timestamp, mode)
+    }
+}
