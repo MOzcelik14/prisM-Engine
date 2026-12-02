@@ -4,6 +4,7 @@
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
+    clippy::many_single_char_names,
     clippy::too_many_arguments,
     clippy::too_many_lines
 )]
@@ -53,6 +54,187 @@ pub fn mc_luma_block(
     let int_y = dst_y + isize::try_from(mv_y.div_euclid(4)).unwrap_or(0);
     let frac_x = mv_x.rem_euclid(4);
     let frac_y = mv_y.rem_euclid(4);
+
+    // Fast interior path: zero boundary clamping and separable 2D half-pel caching.
+    if bw <= 16
+        && bh <= 16
+        && int_x >= 2
+        && int_y >= 2
+        && int_x + (bw as isize) + 3 < w
+        && int_y + (bh as isize) + 3 < h
+    {
+        let ux = int_x as usize;
+        let uy = int_y as usize;
+        if frac_x == 0 && frac_y == 0 {
+            for r in 0..bh {
+                let s_off = (uy + r) * stride + ux;
+                out[r * bw..(r + 1) * bw].copy_from_slice(&data[s_off..s_off + bw]);
+            }
+            return;
+        }
+        if frac_y == 0 {
+            for r in 0..bh {
+                let row = &data[(uy + r) * stride..];
+                for c in 0..bw {
+                    let x = ux + c;
+                    let h_raw = six_tap(
+                        i32::from(row[x - 2]),
+                        i32::from(row[x - 1]),
+                        i32::from(row[x]),
+                        i32::from(row[x + 1]),
+                        i32::from(row[x + 2]),
+                        i32::from(row[x + 3]),
+                    );
+                    let b = ((h_raw + 16) >> 5).clamp(0, 255);
+                    out[r * bw + c] = match frac_x {
+                        2 => b as u8,
+                        1 => ((i32::from(row[x]) + b + 1) >> 1) as u8,
+                        _ => ((i32::from(row[x + 1]) + b + 1) >> 1) as u8,
+                    };
+                }
+            }
+            return;
+        }
+        if frac_x == 0 {
+            for r in 0..bh {
+                let y = uy + r;
+                for c in 0..bw {
+                    let x = ux + c;
+                    let base = y * stride + x;
+                    let v_raw = six_tap(
+                        i32::from(data[base - 2 * stride]),
+                        i32::from(data[base - stride]),
+                        i32::from(data[base]),
+                        i32::from(data[base + stride]),
+                        i32::from(data[base + 2 * stride]),
+                        i32::from(data[base + 3 * stride]),
+                    );
+                    let hv = ((v_raw + 16) >> 5).clamp(0, 255);
+                    out[r * bw + c] = match frac_y {
+                        2 => hv as u8,
+                        1 => ((i32::from(data[base]) + hv + 1) >> 1) as u8,
+                        _ => ((i32::from(data[base + stride]) + hv + 1) >> 1) as u8,
+                    };
+                }
+            }
+            return;
+        }
+
+        // 2D quarter-pel interior: precompute vertical half-pels for `c in -2..bw+3` once per row.
+        let vw = bw + 5;
+        let mut vert_row = [0_i32; 22];
+        for r in 0..bh {
+            let y = uy + r;
+            let row_base = y * stride;
+            for (vc, slot) in vert_row.iter_mut().enumerate().take(vw) {
+                let x = ux + vc - 2;
+                let base = row_base + x;
+                *slot = six_tap(
+                    i32::from(data[base - 2 * stride]),
+                    i32::from(data[base - stride]),
+                    i32::from(data[base]),
+                    i32::from(data[base + stride]),
+                    i32::from(data[base + 2 * stride]),
+                    i32::from(data[base + 3 * stride]),
+                );
+            }
+            let row = &data[row_base..];
+            let next_row = &data[row_base + stride..];
+            for c in 0..bw {
+                let x = ux + c;
+                let j_raw = six_tap(
+                    vert_row[c],
+                    vert_row[c + 1],
+                    vert_row[c + 2],
+                    vert_row[c + 3],
+                    vert_row[c + 4],
+                    vert_row[c + 5],
+                );
+                let j = ((j_raw + 512) >> 10).clamp(0, 255);
+                let val = match (frac_x, frac_y) {
+                    (2, 2) => j,
+                    (1, 2) => (((vert_row[c + 2] + 16) >> 5).clamp(0, 255) + j + 1) >> 1,
+                    (3, 2) => (((vert_row[c + 3] + 16) >> 5).clamp(0, 255) + j + 1) >> 1,
+                    (2, 1) => {
+                        let b_raw = six_tap(
+                            i32::from(row[x - 2]),
+                            i32::from(row[x - 1]),
+                            i32::from(row[x]),
+                            i32::from(row[x + 1]),
+                            i32::from(row[x + 2]),
+                            i32::from(row[x + 3]),
+                        );
+                        (((b_raw + 16) >> 5).clamp(0, 255) + j + 1) >> 1
+                    }
+                    (2, 3) => {
+                        let b_raw = six_tap(
+                            i32::from(next_row[x - 2]),
+                            i32::from(next_row[x - 1]),
+                            i32::from(next_row[x]),
+                            i32::from(next_row[x + 1]),
+                            i32::from(next_row[x + 2]),
+                            i32::from(next_row[x + 3]),
+                        );
+                        (((b_raw + 16) >> 5).clamp(0, 255) + j + 1) >> 1
+                    }
+                    (1, 1) => {
+                        let b_raw = six_tap(
+                            i32::from(row[x - 2]),
+                            i32::from(row[x - 1]),
+                            i32::from(row[x]),
+                            i32::from(row[x + 1]),
+                            i32::from(row[x + 2]),
+                            i32::from(row[x + 3]),
+                        );
+                        let b = ((b_raw + 16) >> 5).clamp(0, 255);
+                        let hv = ((vert_row[c + 2] + 16) >> 5).clamp(0, 255);
+                        (b + hv + 1) >> 1
+                    }
+                    (3, 1) => {
+                        let b_raw = six_tap(
+                            i32::from(row[x - 2]),
+                            i32::from(row[x - 1]),
+                            i32::from(row[x]),
+                            i32::from(row[x + 1]),
+                            i32::from(row[x + 2]),
+                            i32::from(row[x + 3]),
+                        );
+                        let b = ((b_raw + 16) >> 5).clamp(0, 255);
+                        let hv = ((vert_row[c + 3] + 16) >> 5).clamp(0, 255);
+                        (b + hv + 1) >> 1
+                    }
+                    (1, 3) => {
+                        let b_raw = six_tap(
+                            i32::from(next_row[x - 2]),
+                            i32::from(next_row[x - 1]),
+                            i32::from(next_row[x]),
+                            i32::from(next_row[x + 1]),
+                            i32::from(next_row[x + 2]),
+                            i32::from(next_row[x + 3]),
+                        );
+                        let b = ((b_raw + 16) >> 5).clamp(0, 255);
+                        let hv = ((vert_row[c + 2] + 16) >> 5).clamp(0, 255);
+                        (b + hv + 1) >> 1
+                    }
+                    _ => {
+                        let b_raw = six_tap(
+                            i32::from(next_row[x - 2]),
+                            i32::from(next_row[x - 1]),
+                            i32::from(next_row[x]),
+                            i32::from(next_row[x + 1]),
+                            i32::from(next_row[x + 2]),
+                            i32::from(next_row[x + 3]),
+                        );
+                        let b = ((b_raw + 16) >> 5).clamp(0, 255);
+                        let hv = ((vert_row[c + 3] + 16) >> 5).clamp(0, 255);
+                        (b + hv + 1) >> 1
+                    }
+                };
+                out[r * bw + c] = val as u8;
+            }
+        }
+        return;
+    }
 
     if frac_x == 0 && frac_y == 0 {
         for r in 0..bh {
@@ -115,7 +297,6 @@ pub fn mc_luma_block(
                     (m + h_val + 1) >> 1
                 }
                 _ => {
-                    // Center half-pel `j` via 6-tap of vertical half-pels
                     let j_raw = six_tap(
                         vert_half(rx - 2, ry),
                         vert_half(rx - 1, ry),
@@ -182,6 +363,43 @@ pub fn mc_chroma_block(
     let dx = mv_x.rem_euclid(8);
     let dy = mv_y.rem_euclid(8);
 
+    if int_x >= 0
+        && int_y >= 0
+        && int_x + (bw as isize) < chroma_w
+        && int_y + (bh as isize) < chroma_h
+    {
+        let ux = int_x as usize;
+        let uy = int_y as usize;
+        if dx == 0 && dy == 0 {
+            for r in 0..bh {
+                let s_off = (uy + r) * stride + ux;
+                out[r * bw..(r + 1) * bw].copy_from_slice(&data[s_off..s_off + bw]);
+            }
+            return;
+        }
+        let w00 = (8 - dx) * (8 - dy);
+        let w10 = dx * (8 - dy);
+        let w01 = (8 - dx) * dy;
+        let w11 = dx * dy;
+        for r in 0..bh {
+            let row0 = &data[(uy + r) * stride + ux..];
+            let row1 = &data[(uy + r + 1) * stride + ux..];
+            for c in 0..bw {
+                let a = i32::from(row0[c]);
+                let b = i32::from(row0[c + 1]);
+                let c_val = i32::from(row1[c]);
+                let d = i32::from(row1[c + 1]);
+                let val = (w00 * a + w10 * b + w01 * c_val + w11 * d + 32) >> 6;
+                out[r * bw + c] = val as u8;
+            }
+        }
+        return;
+    }
+
+    let w00 = (8 - dx) * (8 - dy);
+    let w10 = dx * (8 - dy);
+    let w01 = (8 - dx) * dy;
+    let w11 = dx * dy;
     for r in 0..bh {
         let ry = int_y + (r as isize);
         for c in 0..bw {
@@ -190,12 +408,7 @@ pub fn mc_chroma_block(
             let b = sample_clamped(data, stride, chroma_w, chroma_h, rx + 1, ry);
             let c_val = sample_clamped(data, stride, chroma_w, chroma_h, rx, ry + 1);
             let d = sample_clamped(data, stride, chroma_w, chroma_h, rx + 1, ry + 1);
-            let val = ((8 - dx) * (8 - dy) * a
-                + dx * (8 - dy) * b
-                + (8 - dx) * dy * c_val
-                + dx * dy * d
-                + 32)
-                >> 6;
+            let val = (w00 * a + w10 * b + w01 * c_val + w11 * d + 32) >> 6;
             out[r * bw + c] = val.clamp(0, 255) as u8;
         }
     }

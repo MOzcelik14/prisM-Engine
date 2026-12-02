@@ -126,9 +126,31 @@ impl<D: Demuxer> MediaSession<D> {
     /// Decodes and returns the next available `(StreamId, DecodedFrame)` across
     /// all supported streams.
     pub fn next_frame(&mut self) -> Result<(StreamId, DecodedFrame)> {
+        self.next_frame_filtered(None)
+    }
+
+    /// Decodes and returns the next `(StreamId, DecodedFrame)` for `target_stream`,
+    /// skipping decoding of packets belonging to other streams.
+    pub fn next_frame_for_stream(&mut self, target_stream: StreamId) -> Result<DecodedFrame> {
+        let (_, frame) = self.next_frame_filtered(Some(target_stream))?;
+        Ok(frame)
+    }
+
+    fn next_frame_filtered(
+        &mut self,
+        filter_stream: Option<StreamId>,
+    ) -> Result<(StreamId, DecodedFrame)> {
         loop {
-            if let Some(item) = self.buffered_frames.pop_front() {
-                return Ok(item);
+            if let Some(pos) = match filter_stream {
+                Some(target) => self
+                    .buffered_frames
+                    .iter()
+                    .position(|(sid, _)| *sid == target),
+                None => (!self.buffered_frames.is_empty()).then_some(0),
+            } {
+                if let Some(item) = self.buffered_frames.remove(pos) {
+                    return Ok(item);
+                }
             }
             if self.demux_eof {
                 return Err(MediaError::EndOfStream);
@@ -137,6 +159,9 @@ impl<D: Demuxer> MediaSession<D> {
             match self.demuxer.next_packet() {
                 Ok(packet) => {
                     let stream_id = packet.stream_id;
+                    if filter_stream.is_some_and(|target| target != stream_id) {
+                        continue;
+                    }
                     if let Some(decoder) = self.decoders.get_mut(&stream_id) {
                         decoder.send_packet(&packet)?;
                         Self::drain_decoder(
@@ -149,6 +174,9 @@ impl<D: Demuxer> MediaSession<D> {
                 Err(MediaError::EndOfStream) => {
                     self.demux_eof = true;
                     for &stream_id in &self.stream_order {
+                        if filter_stream.is_some_and(|target| target != stream_id) {
+                            continue;
+                        }
                         if let Some(decoder) = self.decoders.get_mut(&stream_id) {
                             decoder.flush()?;
                             Self::drain_decoder(

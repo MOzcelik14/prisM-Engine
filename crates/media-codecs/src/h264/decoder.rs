@@ -462,13 +462,25 @@ impl Decoder for H264Decoder {
 }
 
 fn crop_yuv420p_frame(
-    frame: VideoFrame,
+    mut frame: VideoFrame,
     crop: (u32, u32, u32, u32),
     frame_unit: u32,
     out_w: u32,
     out_h: u32,
 ) -> Result<VideoFrame> {
     if crop == (0, 0, 0, 0) && frame.width == out_w && frame.height == out_h {
+        return Ok(frame);
+    }
+
+    // Fast zero-copy crop when only bottom rows are trimmed (e.g., 1920x1088 -> 1920x1080).
+    if crop.0 == 0 && crop.2 == 0 && out_w == frame.width && out_h <= frame.height {
+        let h_y = usize::try_from(out_h).unwrap_or(0);
+        let h_c = h_y.div_ceil(2);
+        let planes = frame.buffer.planes_mut();
+        planes[0].crop_height(h_y);
+        planes[1].crop_height(h_c);
+        planes[2].crop_height(h_c);
+        frame.height = out_h;
         return Ok(frame);
     }
 

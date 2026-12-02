@@ -47,6 +47,10 @@ pub fn deblock_frame(
         return;
     }
 
+    let plane = &mut frame.buffer.planes_mut()[0];
+    let stride = plane.stride();
+    let data = plane.data_mut();
+
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
             let mb_idx = mb_y * mb_w + mb_x;
@@ -70,7 +74,14 @@ pub fn deblock_frame(
                 } else {
                     qp
                 };
-                filter_luma_vertical_edge(frame, mb_x * 16 + edge_x * 4, mb_y * 16, avg_qp, bs);
+                filter_luma_vertical_edge(
+                    data,
+                    stride,
+                    mb_x * 16 + edge_x * 4,
+                    mb_y * 16,
+                    avg_qp,
+                    bs,
+                );
             }
 
             // Horizontal edges (top boundary + 3 internal 4-px edges)
@@ -90,22 +101,32 @@ pub fn deblock_frame(
                 } else {
                     qp
                 };
-                filter_luma_horizontal_edge(frame, mb_x * 16, mb_y * 16 + edge_y * 4, avg_qp, bs);
+                filter_luma_horizontal_edge(
+                    data,
+                    stride,
+                    mb_x * 16,
+                    mb_y * 16 + edge_y * 4,
+                    avg_qp,
+                    bs,
+                );
             }
         }
     }
 }
 
-fn filter_luma_vertical_edge(frame: &mut VideoFrame, edge_x: usize, y0: usize, qp: usize, bs: u8) {
+fn filter_luma_vertical_edge(
+    data: &mut [u8],
+    stride: usize,
+    edge_x: usize,
+    y0: usize,
+    qp: usize,
+    bs: u8,
+) {
     let alpha = ALPHA_TAB[qp];
     let beta = BETA_TAB[qp];
     if alpha == 0 || beta == 0 {
         return;
     }
-
-    let plane = &mut frame.buffer.planes_mut()[0];
-    let stride = plane.stride();
-    let data = plane.data_mut();
 
     for r in 0..16 {
         let row = (y0 + r) * stride;
@@ -150,7 +171,8 @@ fn filter_luma_vertical_edge(frame: &mut VideoFrame, edge_x: usize, y0: usize, q
 }
 
 fn filter_luma_horizontal_edge(
-    frame: &mut VideoFrame,
+    data: &mut [u8],
+    stride: usize,
     x0: usize,
     edge_y: usize,
     qp: usize,
@@ -161,10 +183,6 @@ fn filter_luma_horizontal_edge(
     if alpha == 0 || beta == 0 {
         return;
     }
-
-    let plane = &mut frame.buffer.planes_mut()[0];
-    let stride = plane.stride();
-    let data = plane.data_mut();
 
     for c in 0..16 {
         let col = x0 + c;

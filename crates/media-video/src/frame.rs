@@ -86,6 +86,13 @@ impl Plane {
     pub fn into_vec(self) -> Vec<u8> {
         self.data
     }
+
+    /// Reduces the active height of this plane in-place without reallocating (`new_height <= height`).
+    pub fn crop_height(&mut self, new_height: usize) {
+        if new_height <= self.height {
+            self.height = new_height;
+        }
+    }
 }
 
 /// Collection of image planes backing a [`VideoFrame`].
