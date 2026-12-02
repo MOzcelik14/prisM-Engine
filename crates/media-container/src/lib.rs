@@ -11,6 +11,6 @@ pub mod probe;
 
 pub use demuxer::{Demuxer, SeekMode};
 pub use mkv::MkvDemuxer;
-pub use mp4::Mp4Demuxer;
+pub use mp4::{Mp4Demuxer, Mp4Muxer};
 pub use muxer::Muxer;
 pub use probe::{ProbeConfidence, ProbeResult, probe_container, probe_mkv, probe_mp4};

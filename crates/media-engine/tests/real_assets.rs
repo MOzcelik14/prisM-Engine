@@ -2,13 +2,16 @@
 //!
 //! Run `./scripts/gen_test_assets.sh` to generate fixtures in `target/test-assets/`.
 
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::Path;
 
 use media_audio::SampleFormat;
 use media_codecs::DecodedFrame;
+use media_container::{Demuxer, MkvDemuxer, Mp4Muxer, Muxer};
 use media_core::{CodecId, MediaError, Timestamp};
 use media_engine::{MediaSession, PlaybackController, SyncConfig, VideoStep};
-use media_io::FileSource;
+use media_io::{FileSource, MemorySource};
 
 fn asset_path(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -531,6 +534,113 @@ fn real_mkv_h264_high_aac_demux_decode_and_seek() {
     }
     assert!(reached_eos);
     assert_eq!(presented, 8);
+}
+
+#[test]
+fn real_mkv_to_mp4_remux_roundtrip_and_decode() {
+    let mkv_path = asset_path("synth_64x64_h264_aac.mkv");
+    if !mkv_path.exists() {
+        return;
+    }
+
+    let mut mkv = MkvDemuxer::open(FileSource::open(&mkv_path).unwrap()).unwrap();
+    let mut muxer = Mp4Muxer::new(Cursor::new(Vec::new()));
+    let mut id_map = HashMap::new();
+    for stream in &mkv.media_info().streams {
+        let out_id = muxer.add_stream(stream).unwrap();
+        id_map.insert(stream.id, out_id);
+    }
+    muxer.write_header().unwrap();
+
+    loop {
+        match mkv.next_packet() {
+            Ok(mut pkt) => {
+                if let Some(&new_id) = id_map.get(&pkt.stream_id) {
+                    pkt.stream_id = new_id;
+                    muxer.write_packet(&pkt).unwrap();
+                }
+            }
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("MKV read during remux failed: {e}"),
+        }
+    }
+    muxer.finalize().unwrap();
+    let mp4_bytes = muxer.into_inner().into_inner();
+
+    let mut session = MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4_bytes)).unwrap();
+    let vid_id = session.media_info().video_streams().next().unwrap().id;
+
+    let mut v_frames = Vec::new();
+    let mut a_count = 0_usize;
+    loop {
+        match session.next_frame() {
+            Ok((id, DecodedFrame::Video(vf))) if id == vid_id => v_frames.push(vf),
+            Ok((_id, DecodedFrame::Audio(_))) => a_count += 1,
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("remuxed MP4 decode failed: {e}"),
+        }
+    }
+    assert_eq!(v_frames.len(), 8);
+    assert!(a_count > 0, "expected AAC frames from remuxed MP4");
+
+    let yuv_path = asset_path("synth_64x64_h264_aac_mkv.yuv");
+    if yuv_path.exists() {
+        let ref_yuv = std::fs::read(&yuv_path).unwrap();
+        let frame_bytes = 64 * 64 * 3 / 2;
+        assert_eq!(ref_yuv.len(), 8 * frame_bytes);
+        for (idx, vf) in v_frames.iter().enumerate() {
+            let off = idx * frame_bytes;
+            let yp = &vf.buffer.planes()[0];
+            let up = &vf.buffer.planes()[1];
+            let vp = &vf.buffer.planes()[2];
+            let psnr_y = y_psnr(yp.data(), yp.stride(), &ref_yuv[off..off + 64 * 64]);
+            let psnr_u = plane_psnr(
+                up.data(),
+                up.stride(),
+                &ref_yuv[off + 64 * 64..off + 64 * 64 + 32 * 32],
+                32,
+                32,
+            );
+            let psnr_v = plane_psnr(
+                vp.data(),
+                vp.stride(),
+                &ref_yuv[off + 64 * 64 + 32 * 32..off + frame_bytes],
+                32,
+                32,
+            );
+            assert!(
+                psnr_y > 25.0,
+                "Remuxed MP4 frame {idx} Y PSNR {psnr_y:.2} dB"
+            );
+            assert!(
+                psnr_u > 25.0,
+                "Remuxed MP4 frame {idx} U PSNR {psnr_u:.2} dB"
+            );
+            assert!(
+                psnr_v > 25.0,
+                "Remuxed MP4 frame {idx} V PSNR {psnr_v:.2} dB"
+            );
+        }
+    }
+
+    let seek_pts = v_frames[4].info.pts.unwrap_or(160);
+    session
+        .seek_keyframe(vid_id, Timestamp::new(seek_pts, v_frames[4].info.time_base))
+        .unwrap();
+    let mut tail_v = 0_usize;
+    loop {
+        match session.next_frame() {
+            Ok((id, DecodedFrame::Video(_))) if id == vid_id => tail_v += 1,
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("remuxed MP4 post-seek decode failed: {e}"),
+        }
+    }
+    assert!(
+        (1..=8).contains(&tail_v),
+        "unexpected post-seek count in remuxed MP4: {tail_v}"
+    );
 }
 
 fn y_psnr(data: &[u8], stride: usize, ref_y: &[u8]) -> f64 {
