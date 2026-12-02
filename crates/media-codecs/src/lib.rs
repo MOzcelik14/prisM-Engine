@@ -5,6 +5,7 @@
 //! [`Decoder`] and [`Encoder`] traits, keeping foreign details isolated.
 
 pub mod aac;
+pub mod bitwriter;
 pub mod decoder;
 pub mod encoder;
 pub mod h264;
@@ -14,6 +15,36 @@ pub mod registry;
 pub use aac::AacDecoder;
 pub use decoder::{DecodedFrame, Decoder};
 pub use encoder::Encoder;
-pub use h264::register_builtin_decoders;
-pub use pcm::PcmDecoder;
-pub use registry::{CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory};
+pub use h264::{H264Encoder, H264EncoderConfig, register_builtin_decoders};
+pub use pcm::{PcmDecoder, PcmEncoder};
+pub use registry::{
+    CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory, EncoderFactory,
+};
+
+/// Registers built-in native encoders (`prism-h264-enc`, `prism-pcm-enc`) into `registry`.
+pub fn register_builtin_encoders(registry: &mut CodecRegistry) {
+    registry.register_encoder(
+        CodecDescriptor {
+            codec_id: media_core::CodecId::H264,
+            implementation_name: "prism-h264-enc",
+            capabilities: CodecCapabilities {
+                decode: false,
+                encode: true,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(H264Encoder::from_codec_parameters(params)?))),
+    );
+    registry.register_encoder(
+        CodecDescriptor {
+            codec_id: media_core::CodecId::Pcm,
+            implementation_name: "prism-pcm-enc",
+            capabilities: CodecCapabilities {
+                decode: false,
+                encode: true,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(PcmEncoder::new(params)?))),
+    );
+}

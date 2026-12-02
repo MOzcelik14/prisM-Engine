@@ -1,0 +1,246 @@
+//! End-to-end tests for native `H264Encoder`, `PcmEncoder`, `CodecRegistry`,
+//! and MP4 export (`Mp4Muxer` -> `MediaSession::open_mp4_builtin`).
+
+use std::io::Cursor;
+
+use media_audio::{AudioFrame, ChannelLayout, SampleFormat, SampleLayout};
+use media_codecs::{
+    CodecRegistry, DecodedFrame, Decoder, Encoder, H264Encoder, H264EncoderConfig, PcmEncoder,
+    h264::H264Decoder, register_builtin_encoders,
+};
+use media_container::{Mp4Muxer, Muxer};
+use media_core::{
+    AudioParameters, CodecId, CodecParameters, FrameInfo, MediaType, Metadata, Stream, StreamId,
+    TimeBase,
+};
+use media_engine::MediaSession;
+use media_io::MemorySource;
+use media_video::{PixelFormat, VideoFrame};
+
+fn make_gradient_yuv420p(width: u32, height: u32, offset: u8, info: FrameInfo) -> VideoFrame {
+    let mut frame = VideoFrame::allocate(width, height, PixelFormat::Yuv420p, info).expect("alloc");
+    let w = width as usize;
+    let h = height as usize;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+
+    let planes = frame.buffer.planes_mut();
+    let y_stride = planes[0].stride();
+    let y_data = planes[0].data_mut();
+    for r in 0..h {
+        for c in 0..w {
+            let val = u8::try_from((r * 3 + c * 5 + usize::from(offset)) % 220 + 16).unwrap_or(16);
+            y_data[r * y_stride + c] = val;
+        }
+    }
+
+    let u_stride = planes[1].stride();
+    let u_data = planes[1].data_mut();
+    for r in 0..ch {
+        for c in 0..cw {
+            u_data[r * u_stride + c] = u8::try_from(100 + (r + c) % 40).unwrap_or(128);
+        }
+    }
+
+    let v_stride = planes[2].stride();
+    let v_data = planes[2].data_mut();
+    for r in 0..ch {
+        for c in 0..cw {
+            v_data[r * v_stride + c] = u8::try_from(140 + (r + c) % 40).unwrap_or(128);
+        }
+    }
+
+    frame
+}
+
+#[test]
+fn h264_encoder_lossless_ipcm_roundtrip_odd_dimensions() {
+    let tb = TimeBase::new(1, 30).expect("tb");
+    let mut info = FrameInfo::new(tb);
+    info.pts = Some(0);
+    info.duration = Some(1);
+
+    let src = make_gradient_yuv420p(50, 34, 7, info);
+    let mut cfg = H264EncoderConfig::new(50, 34);
+    cfg.qp = 0; // Lossless I_PCM
+    let mut enc = H264Encoder::new(cfg).expect("new encoder");
+    let params = enc.codec_parameters(30, 1);
+
+    enc.send_frame(&DecodedFrame::Video(src.clone()))
+        .expect("send");
+    let pkt = enc.receive_packet().expect("pkt");
+
+    let mut dec = H264Decoder::new(&params).expect("decoder");
+    dec.send_packet(&pkt).expect("dec send");
+    dec.flush().expect("dec flush");
+    let DecodedFrame::Video(out) = dec.receive_frame().expect("dec frame") else {
+        panic!("expected video frame");
+    };
+
+    assert_eq!(out.width, 50);
+    assert_eq!(out.height, 34);
+    for p in 0..3 {
+        let sp = src.buffer.plane(p).expect("src plane");
+        let dp = out.buffer.plane(p).expect("dst plane");
+        for r in 0..sp.height() {
+            assert_eq!(
+                sp.row(r),
+                dp.row(r),
+                "lossless mismatch at plane {p} row {r}"
+            );
+        }
+    }
+}
+
+#[test]
+fn h264_encoder_i16x16_cavlc_roundtrip_psnr() {
+    let tb = TimeBase::new(1, 30).expect("tb");
+    let mut info = FrameInfo::new(tb);
+    info.pts = Some(0);
+    info.duration = Some(1);
+
+    let src = make_gradient_yuv420p(64, 64, 13, info);
+    let mut cfg = H264EncoderConfig::new(64, 64);
+    cfg.qp = 18;
+    let mut enc = H264Encoder::new(cfg).expect("new encoder");
+    let params = enc.codec_parameters(30, 1);
+
+    enc.send_frame(&DecodedFrame::Video(src.clone()))
+        .expect("send");
+    let pkt = enc.receive_packet().expect("pkt");
+
+    let mut dec = H264Decoder::new(&params).expect("decoder");
+    dec.send_packet(&pkt).expect("dec send");
+    dec.flush().expect("dec flush");
+    let DecodedFrame::Video(out) = dec.receive_frame().expect("dec frame") else {
+        panic!("expected video frame");
+    };
+
+    assert_eq!(out.width, 64);
+    assert_eq!(out.height, 64);
+
+    let sp = src.buffer.plane(0).expect("src y");
+    let dp = out.buffer.plane(0).expect("dst y");
+    let mut sse = 0_u64;
+    for r in 0..64 {
+        let sr = sp.row(r).expect("sr");
+        let dr = dp.row(r).expect("dr");
+        for c in 0..64 {
+            let diff = i64::from(sr[c]) - i64::from(dr[c]);
+            sse += u64::try_from(diff * diff).unwrap_or(0);
+        }
+    }
+    let mse = f64::from(u32::try_from(sse).expect("sse fits u32")) / (64.0 * 64.0);
+    let psnr = if mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0_f64 * 255.0 / mse).log10()
+    };
+    assert!(psnr >= 30.0, "expected PSNR >= 30 dB, got {psnr:.2} dB");
+}
+
+#[test]
+fn end_to_end_encode_and_mux_mp4_roundtrip() {
+    let mut registry = CodecRegistry::new();
+    register_builtin_encoders(&mut registry);
+    assert!(registry.supports_encoder(&CodecId::H264));
+    assert!(registry.supports_encoder(&CodecId::Pcm));
+
+    let v_tb = TimeBase::new(1, 30).expect("v_tb");
+    let a_tb = TimeBase::new(1, 48_000).expect("a_tb");
+
+    let mut h264_cfg = H264EncoderConfig::new(32, 32);
+    h264_cfg.qp = 20;
+    h264_cfg.keyframe_interval = 2;
+    let mut v_enc = H264Encoder::new(h264_cfg).expect("v_enc");
+    let v_params = v_enc.codec_parameters(30, 1);
+
+    let mut pcm_params = CodecParameters::new(CodecId::Pcm);
+    pcm_params.audio = Some(AudioParameters {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    let mut a_enc = PcmEncoder::new(&pcm_params).expect("a_enc");
+    let a_out_params = a_enc.codec_parameters();
+
+    let v_stream = Stream {
+        id: StreamId(1),
+        index: 0,
+        media_type: MediaType::Video,
+        codec: v_params,
+        time_base: v_tb,
+        duration: Some(4),
+        start_time: Some(0),
+        metadata: Metadata::default(),
+    };
+    let a_stream = Stream {
+        id: StreamId(2),
+        index: 1,
+        media_type: MediaType::Audio,
+        codec: a_out_params,
+        time_base: a_tb,
+        duration: Some(6400),
+        start_time: Some(0),
+        metadata: Metadata::default(),
+    };
+
+    let mut mp4_buf = Cursor::new(Vec::new());
+    let mut muxer = Mp4Muxer::new(&mut mp4_buf);
+    muxer.add_stream(&v_stream).expect("add video stream");
+    muxer.add_stream(&a_stream).expect("add audio stream");
+    muxer.write_header().expect("write header");
+
+    for idx in 0..4_i64 {
+        let mut v_info = FrameInfo::new(v_tb);
+        v_info.pts = Some(idx);
+        v_info.duration = Some(1);
+        let vf = make_gradient_yuv420p(32, 32, u8::try_from(idx * 17).unwrap_or(0), v_info);
+        v_enc.send_frame(&DecodedFrame::Video(vf)).expect("v send");
+        let mut v_pkt = v_enc.receive_packet().expect("v pkt");
+        v_pkt.stream_id = StreamId(1);
+        muxer.write_packet(&v_pkt).expect("mux video");
+
+        let mut a_info = FrameInfo::new(a_tb);
+        a_info.pts = Some(idx * 1600);
+        a_info.duration = Some(1600);
+        let af = AudioFrame::allocate(
+            48_000,
+            ChannelLayout::Stereo,
+            SampleFormat::F32,
+            SampleLayout::Planar,
+            1600,
+            a_info,
+        )
+        .expect("af");
+        a_enc.send_frame(&DecodedFrame::Audio(af)).expect("a send");
+        let mut a_pkt = a_enc.receive_packet().expect("a pkt");
+        a_pkt.stream_id = StreamId(2);
+        muxer.write_packet(&a_pkt).expect("mux audio");
+    }
+
+    muxer.finalize().expect("finalize mp4");
+
+    let mp4_bytes = mp4_buf.into_inner();
+    let mut session =
+        MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4_bytes)).expect("open exported");
+    assert_eq!(session.media_info().streams.len(), 2);
+
+    let mut decoded_video = 0_usize;
+    let mut decoded_audio = 0_usize;
+    while let Ok((_, frame)) = session.next_frame() {
+        match frame {
+            DecodedFrame::Video(vf) => {
+                assert_eq!(vf.width, 32);
+                assert_eq!(vf.height, 32);
+                decoded_video += 1;
+            }
+            DecodedFrame::Audio(af) => {
+                assert_eq!(af.sample_rate, 48_000);
+                assert_eq!(af.num_samples, 1600);
+                decoded_audio += 1;
+            }
+        }
+    }
+    assert_eq!(decoded_video, 4);
+    assert_eq!(decoded_audio, 4);
+}

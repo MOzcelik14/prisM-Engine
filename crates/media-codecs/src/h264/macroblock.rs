@@ -1300,7 +1300,7 @@ fn decode_i16x16(
 
     // 3. Luma 4x4 AC residual + spatial reconstruction
     let mut recon_y = pred_y;
-    for blk_idx in 0..16 {
+    for (blk_idx, &(bx_px, by_px)) in LUMA_4X4_POS.iter().enumerate() {
         let mut ac = [0_i32; 16];
         if cbp_luma != 0 {
             let nc = ctx.luma_nc(mb_x, mb_y, blk_idx);
@@ -1308,11 +1308,10 @@ fn decode_i16x16(
             ctx.nz_luma[mb_idx][blk_idx] = tc;
             dequant_4x4_scaled(&mut ac, qp, true, &ctx.scaling_lists.scaling_4x4[0]);
         }
-        ac[0] = dc_transformed[blk_idx];
+        ac[0] = dc_transformed[(by_px / 4) * 4 + (bx_px / 4)];
         let mut res = [0_i32; 16];
         idct_4x4(&ac, &mut res);
 
-        let (bx_px, by_px) = LUMA_4X4_POS[blk_idx];
         for r in 0..4 {
             for c in 0..4 {
                 let idx = (by_px + r) * 16 + (bx_px + c);

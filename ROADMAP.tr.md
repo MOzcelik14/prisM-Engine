@@ -58,8 +58,8 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 ## Faz 5 — Kodlama ve Birleştirme (Dışa Aktarım Yolu — Devam Ediyor)
 - [x] ISO BMFF `Mp4Muxer`, `remux_to_mp4` / `remux_path_to_mp4` ve `prism_tool` CLI örneği
-- [ ] Yerel `Encoder` boru hattı (`H.264` + `AAC`)
-- [ ] Bit hızı/CRF kontrolü, iptal kancaları ve meta veri koruma
+- [x] Yerel `Encoder` boru hattı: `H264Encoder` (Baseline `I_PCM` kayıpsız + `I_16x16` CAVLC + `avcC`), `PcmEncoder` (`sowt`/`U8`/`I16`/`I32`/`F32`) ve `CodecRegistry::register_builtin_encoders`
+- [ ] Yerel `AAC` encoder, bit hızı/CRF hız kontrolü, iptal kancaları ve meta veri koruma
 
 **Çıkış Kriteri:** Dışa aktarılan MP4 dosyaları oynatılabilir ve kapsayıcı/bit akışı doğrulamasından hatasız geçer; dışa aktarım ortasında iptal kaynakları deterministik olarak temizler.
 

@@ -3,9 +3,13 @@
 use media_core::{CodecId, CodecParameters, MediaError, Result};
 
 use crate::decoder::Decoder;
+use crate::encoder::Encoder;
 
 /// Factory function that constructs a [`Decoder`] from [`CodecParameters`].
 pub type DecoderFactory = Box<dyn Fn(&CodecParameters) -> Result<Box<dyn Decoder>> + Send + Sync>;
+
+/// Factory function that constructs an [`Encoder`] from [`CodecParameters`].
+pub type EncoderFactory = Box<dyn Fn(&CodecParameters) -> Result<Box<dyn Encoder>> + Send + Sync>;
 
 /// Capability flags for a registered codec implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,10 +38,16 @@ struct RegisteredDecoder {
     factory: DecoderFactory,
 }
 
-/// Registry of available decoder backends.
+struct RegisteredEncoder {
+    descriptor: CodecDescriptor,
+    factory: EncoderFactory,
+}
+
+/// Registry of available decoder and encoder backends.
 #[derive(Default)]
 pub struct CodecRegistry {
     decoders: Vec<RegisteredDecoder>,
+    encoders: Vec<RegisteredEncoder>,
 }
 
 impl CodecRegistry {
@@ -54,9 +64,22 @@ impl CodecRegistry {
         });
     }
 
+    /// Registers an encoder backend.
+    pub fn register_encoder(&mut self, descriptor: CodecDescriptor, factory: EncoderFactory) {
+        self.encoders.push(RegisteredEncoder {
+            descriptor,
+            factory,
+        });
+    }
+
     /// Lists all registered decoder descriptors.
     pub fn decoders(&self) -> impl Iterator<Item = &CodecDescriptor> {
         self.decoders.iter().map(|entry| &entry.descriptor)
+    }
+
+    /// Lists all registered encoder descriptors.
+    pub fn encoders(&self) -> impl Iterator<Item = &CodecDescriptor> {
+        self.encoders.iter().map(|entry| &entry.descriptor)
     }
 
     /// Returns `true` if at least one registered decoder supports `codec_id`.
@@ -66,9 +89,26 @@ impl CodecRegistry {
             .any(|entry| &entry.descriptor.codec_id == codec_id)
     }
 
+    /// Returns `true` if at least one registered encoder supports `codec_id`.
+    pub fn supports_encoder(&self, codec_id: &CodecId) -> bool {
+        self.encoders
+            .iter()
+            .any(|entry| &entry.descriptor.codec_id == codec_id)
+    }
+
     /// Creates a decoder for `params` using the first matching registered backend.
     pub fn create_decoder(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
         for entry in &self.decoders {
+            if entry.descriptor.codec_id == params.codec_id {
+                return (entry.factory)(params);
+            }
+        }
+        Err(MediaError::UnsupportedCodec(params.codec_id.clone()))
+    }
+
+    /// Creates an encoder for `params` using the first matching registered backend.
+    pub fn create_encoder(&self, params: &CodecParameters) -> Result<Box<dyn Encoder>> {
+        for entry in &self.encoders {
             if entry.descriptor.codec_id == params.codec_id {
                 return (entry.factory)(params);
             }

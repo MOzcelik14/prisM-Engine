@@ -98,6 +98,99 @@ pub fn decode_run_before_exact(br: &mut BitReader<'_>, zeros_left: usize) -> Res
     Ok(run.min(zeros_left))
 }
 
+/// Encodes `coeff_token` `(total_coeff, trailing_ones)` per ITU-T H.264 Table 9-5.
+pub(crate) fn encode_coeff_token_exact(
+    bw: &mut crate::bitwriter::BitWriter,
+    n_c: i8,
+    total_coeff: u8,
+    trailing_ones: u8,
+) -> Result<()> {
+    if n_c >= 8 {
+        let tc = total_coeff.min(16);
+        let t1 = trailing_ones.min(3).min(tc);
+        if tc == 0 {
+            bw.write_bits(3, 6);
+        } else {
+            let code = ((u32::from(tc) - 1) << 2) | u32::from(t1);
+            bw.write_bits(code, 6);
+        }
+        return Ok(());
+    }
+
+    let table: &[(u16, u8, u8, u8)] = match n_c {
+        i8::MIN..=-1 => &COEFF_TOKEN_CHROMA_DC,
+        0 | 1 => &COEFF_TOKEN_NC0,
+        2 | 3 => &COEFF_TOKEN_NC2,
+        _ => &COEFF_TOKEN_NC4,
+    };
+
+    for &(code, len, tc, t1) in table {
+        if tc == total_coeff && t1 == trailing_ones {
+            bw.write_bits(u32::from(code), len);
+            return Ok(());
+        }
+    }
+
+    Err(MediaError::InvalidData(format!(
+        "no CAVLC coeff_token encoding for nC={n_c}, tc={total_coeff}, t1={trailing_ones}"
+    )))
+}
+
+/// Encodes `total_zeros` per ITU-T H.264 Tables 9-7 and 9-8.
+pub(crate) fn encode_total_zeros_exact(
+    bw: &mut crate::bitwriter::BitWriter,
+    total_coeff: usize,
+    max_num_coeff: usize,
+    total_zeros: usize,
+) -> Result<()> {
+    let table: &[(u16, u8, u8)] = if max_num_coeff == 4 {
+        TOTAL_ZEROS_CHROMA_DC[total_coeff - 1]
+    } else {
+        TOTAL_ZEROS_4X4[total_coeff - 1]
+    };
+    let tz = u8::try_from(total_zeros).unwrap_or(u8::MAX);
+    for &(code, len, val) in table {
+        if val == tz {
+            bw.write_bits(u32::from(code), len);
+            return Ok(());
+        }
+    }
+    Err(MediaError::InvalidData(format!(
+        "no CAVLC total_zeros encoding for tc={total_coeff}, max={max_num_coeff}, tz={total_zeros}"
+    )))
+}
+
+/// Encodes `run_before` per ITU-T H.264 Table 9-9.
+pub(crate) fn encode_run_before_exact(
+    bw: &mut crate::bitwriter::BitWriter,
+    zeros_left: usize,
+    run_before: usize,
+) {
+    if zeros_left == 0 {
+        return;
+    }
+    if zeros_left <= 6 {
+        let rb = u8::try_from(run_before).unwrap_or(u8::MAX);
+        for &(code, len, val) in RUN_BEFORE_1_TO_6[zeros_left - 1] {
+            if val == rb {
+                bw.write_bits(u32::from(code), len);
+                return;
+            }
+        }
+        return;
+    }
+    if run_before < 7 {
+        let prefix = u32::try_from(7 - run_before).unwrap_or(1);
+        bw.write_bits(prefix, 3);
+    } else {
+        bw.write_bits(0, 3);
+        for _ in 7..run_before {
+            bw.write_bit(false);
+        }
+        bw.write_bit(true);
+    }
+}
+
 // Table 9-5: nC == -1 (2x2 Chroma DC) -> (code, len, total_coeff, trailing_ones)
 #[rustfmt::skip]
 const COEFF_TOKEN_CHROMA_DC: [(u16, u8, u8, u8); 14] = [

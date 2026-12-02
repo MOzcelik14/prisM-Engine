@@ -8,6 +8,7 @@ pub mod cavlc_tables;
 pub mod deblock;
 pub mod decoder;
 pub mod dpb;
+pub mod encoder;
 pub mod inter;
 pub mod intra;
 pub mod macroblock;
@@ -23,6 +24,7 @@ pub use cavlc::{ZIGZAG_4X4, decode_cavlc_block};
 pub use deblock::deblock_frame;
 pub use decoder::{H264Decoder, register_builtin_decoders};
 pub use dpb::{DecodedPictureBuffer, ReferenceFrame};
+pub use encoder::{H264Encoder, H264EncoderConfig};
 pub use inter::{mc_chroma_block, mc_luma_block};
 pub use intra::{
     Intra4x4Mode, Intra4x4Neighbors, Intra8x8Neighbors, Intra16x16Mode, Intra16x16Neighbors,
