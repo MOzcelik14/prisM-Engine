@@ -4,8 +4,10 @@ use media_core::{MediaError, Result};
 use media_io::MediaSource;
 
 use crate::demuxer::Demuxer;
+use crate::flac::FlacDemuxer;
 use crate::mkv::MkvDemuxer;
 use crate::mp4::Mp4Demuxer;
+use crate::wav::WavDemuxer;
 
 /// Confidence level of a container format probe against header bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,15 +76,49 @@ pub fn probe_mkv(header: &[u8]) -> ProbeResult {
     }
 }
 
-/// Probes a header byte slice across all built-in container formats (MP4/MOV and MKV/`WebM`).
-pub fn probe_container(header: &[u8]) -> ProbeResult {
-    let mp4 = probe_mp4(header);
-    let mkv = probe_mkv(header);
-    if mkv.confidence > mp4.confidence {
-        mkv
-    } else {
-        mp4
+/// Probes a header byte slice for RIFF/WAVE container signatures.
+pub fn probe_wav(header: &[u8]) -> ProbeResult {
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+        return ProbeResult {
+            format_name: "wav",
+            confidence: ProbeConfidence::High,
+        };
     }
+    ProbeResult {
+        format_name: "wav",
+        confidence: ProbeConfidence::None,
+    }
+}
+
+/// Probes a header byte slice for native `.flac` (`fLaC`) container signatures.
+pub fn probe_flac(header: &[u8]) -> ProbeResult {
+    if header.len() >= 4 && &header[0..4] == b"fLaC" {
+        return ProbeResult {
+            format_name: "flac",
+            confidence: ProbeConfidence::High,
+        };
+    }
+    ProbeResult {
+        format_name: "flac",
+        confidence: ProbeConfidence::None,
+    }
+}
+
+/// Probes a header byte slice across all built-in container formats (MP4/MOV, MKV/`WebM`, WAV, FLAC).
+pub fn probe_container(header: &[u8]) -> ProbeResult {
+    let candidates = [
+        probe_mp4(header),
+        probe_mkv(header),
+        probe_wav(header),
+        probe_flac(header),
+    ];
+    candidates
+        .into_iter()
+        .max_by_key(|r| r.confidence)
+        .unwrap_or(ProbeResult {
+            format_name: "mp4",
+            confidence: ProbeConfidence::None,
+        })
 }
 
 /// Probes `source` and opens the matching concrete [`Demuxer`] (`Mp4Demuxer` or `MkvDemuxer`).
@@ -116,6 +152,8 @@ pub fn open_demuxer<S: MediaSource + 'static>(mut source: S) -> Result<Box<dyn D
     match probed.format_name {
         "mp4" | "mov" => Ok(Box::new(Mp4Demuxer::open(source)?)),
         "matroska" | "webm" => Ok(Box::new(MkvDemuxer::open(source)?)),
+        "wav" => Ok(Box::new(WavDemuxer::open(source)?)),
+        "flac" => Ok(Box::new(FlacDemuxer::open(source)?)),
         other => Err(MediaError::UnsupportedFormat(format!(
             "unsupported container format: {other}"
         ))),
