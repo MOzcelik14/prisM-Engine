@@ -78,6 +78,7 @@ pub struct H264Decoder {
     flushed: bool,
     frame_pool: VideoFramePool,
     cabac_state: CabacMbState,
+    mb_ctx: MacroblockContext,
 }
 
 impl H264Decoder {
@@ -100,6 +101,7 @@ impl H264Decoder {
             flushed: false,
             frame_pool: VideoFramePool::new(8, 64 * 1024 * 1024),
             cabac_state: CabacMbState::default(),
+            mb_ctx: MacroblockContext::default(),
         };
 
         if !params.extra_data.is_empty() {
@@ -200,6 +202,7 @@ impl H264Decoder {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn decode_slice(
         &mut self,
         nal_payload: &[u8],
@@ -292,11 +295,16 @@ impl H264Decoder {
             transform_8x8_mode_flag,
         };
 
-        let mut mb_ctx = MacroblockContext::new(mb_w, mb_h, slice_qp);
+        let mut mb_ctx = std::mem::take(&mut self.mb_ctx);
+        mb_ctx.prepare(mb_w, mb_h, slice_qp);
         mb_ctx.chroma_qp_index_offset = chroma_qp_index_offset;
         mb_ctx.second_chroma_qp_index_offset = second_chroma_qp_index_offset;
         mb_ctx.scaling_lists = scaling_lists;
-        self.decode_slice_body(&mut br, &slice, &cfg, &mut frame, &mut mb_ctx)?;
+        let decode_res = self.decode_slice_body(&mut br, &slice, &cfg, &mut frame, &mut mb_ctx);
+        if decode_res.is_err() {
+            self.mb_ctx = mb_ctx;
+            return decode_res;
+        }
         deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
 
         if hdr.nal_ref_idc != 0 {
@@ -309,6 +317,7 @@ impl H264Decoder {
                 self.frame_pool.release(evicted);
             }
         }
+        self.mb_ctx = mb_ctx;
 
         let out_frame = crop_yuv420p_frame(frame, crop, crop_frame_unit, width, height)?;
         self.enqueue_decoded_frame(cur_poc, poc_type, max_ref_frames, out_frame);

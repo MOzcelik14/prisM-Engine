@@ -56,6 +56,7 @@ const INTRA_4X4_CBP_MAP: [u8; 48] = [
 ];
 
 /// Per-frame macroblock neighbor state for `nC` and `Intra_4x4` mode prediction.
+#[derive(Default)]
 pub struct MacroblockContext {
     pub(crate) mb_w: usize,
     nz_luma: Vec<[u8; 16]>,
@@ -84,23 +85,56 @@ pub struct MacroblockContext {
 impl MacroblockContext {
     /// Allocates context state for `mb_w * mb_h` macroblocks starting at `slice_qp`.
     pub fn new(mb_w: usize, mb_h: usize, slice_qp: i32) -> Self {
+        let mut ctx = Self::default();
+        ctx.prepare(mb_w, mb_h, slice_qp);
+        ctx
+    }
+
+    /// Reuses existing allocations for `mb_w * mb_h` macroblocks when dimensions match.
+    pub fn prepare(&mut self, mb_w: usize, mb_h: usize, slice_qp: i32) {
         let total = mb_w * mb_h;
         let init_qp = slice_qp.clamp(0, 51);
-        Self {
-            mb_w,
-            nz_luma: vec![[0_u8; 16]; total],
-            nz_cb: vec![[0_u8; 4]; total],
-            nz_cr: vec![[0_u8; 4]; total],
-            intra4x4_modes: vec![[Intra4x4Mode::Dc; 16]; total],
-            mb_qps: vec![init_qp as u8; total],
-            mb_is_intra: vec![true; total],
-            mvs: vec![(0, 0); total],
-            mv_grid: [vec![[(0, 0); 16]; total], vec![[(0, 0); 16]; total]],
-            ref_grid: [vec![[-1_i8; 16]; total], vec![[-1_i8; 16]; total]],
-            chroma_qp_index_offset: 0,
-            second_chroma_qp_index_offset: 0,
-            scaling_lists: ScalingLists::flat(),
-            qp: init_qp,
+        self.mb_w = mb_w;
+        self.chroma_qp_index_offset = 0;
+        self.second_chroma_qp_index_offset = 0;
+        self.scaling_lists = ScalingLists::flat();
+        self.qp = init_qp;
+
+        if self.mb_qps.len() == total {
+            self.nz_luma.fill([0_u8; 16]);
+            self.nz_cb.fill([0_u8; 4]);
+            self.nz_cr.fill([0_u8; 4]);
+            self.intra4x4_modes.fill([Intra4x4Mode::Dc; 16]);
+            self.mb_qps.fill(init_qp as u8);
+            self.mb_is_intra.fill(true);
+            self.mvs.fill((0, 0));
+            self.mv_grid[0].fill([(0, 0); 16]);
+            self.mv_grid[1].fill([(0, 0); 16]);
+            self.ref_grid[0].fill([-1_i8; 16]);
+            self.ref_grid[1].fill([-1_i8; 16]);
+        } else {
+            self.nz_luma.resize(total, [0_u8; 16]);
+            self.nz_luma.fill([0_u8; 16]);
+            self.nz_cb.resize(total, [0_u8; 4]);
+            self.nz_cb.fill([0_u8; 4]);
+            self.nz_cr.resize(total, [0_u8; 4]);
+            self.nz_cr.fill([0_u8; 4]);
+            self.intra4x4_modes.resize(total, [Intra4x4Mode::Dc; 16]);
+            self.intra4x4_modes.fill([Intra4x4Mode::Dc; 16]);
+            self.mb_qps.resize(total, init_qp as u8);
+            self.mb_qps.fill(init_qp as u8);
+            self.mb_is_intra.resize(total, true);
+            self.mb_is_intra.fill(true);
+            self.mvs.resize(total, (0, 0));
+            self.mvs.fill((0, 0));
+            self.mv_grid[0].resize(total, [(0, 0); 16]);
+            self.mv_grid[0].fill([(0, 0); 16]);
+            self.mv_grid[1].resize(total, [(0, 0); 16]);
+            self.mv_grid[1].fill([(0, 0); 16]);
+            self.ref_grid[0].resize(total, [-1_i8; 16]);
+            self.ref_grid[0].fill([-1_i8; 16]);
+            self.ref_grid[1].resize(total, [-1_i8; 16]);
+            self.ref_grid[1].fill([-1_i8; 16]);
         }
     }
 
@@ -705,7 +739,8 @@ pub(crate) fn copy_mc_rect(
     mv_x: i32,
     mv_y: i32,
 ) {
-    let mut y_pred = vec![0_u8; bw * bh];
+    let mut y_buf = [0_u8; 256];
+    let y_pred = &mut y_buf[..bw * bh];
     crate::h264::inter::mc_luma_block(
         ref_frame,
         dst_x as isize,
@@ -714,7 +749,7 @@ pub(crate) fn copy_mc_rect(
         bh,
         mv_x,
         mv_y,
-        &mut y_pred,
+        y_pred,
     );
     let y_plane = &mut dst.buffer.planes_mut()[0];
     let y_stride = y_plane.stride();
@@ -728,8 +763,9 @@ pub(crate) fn copy_mc_rect(
     let ch = bh / 2;
     let cx = dst_x / 2;
     let cy = dst_y / 2;
+    let mut c_buf = [0_u8; 64];
     for plane_idx in [1_usize, 2] {
-        let mut c_pred = vec![0_u8; cw * ch];
+        let c_pred = &mut c_buf[..cw * ch];
         crate::h264::inter::mc_chroma_block(
             ref_frame,
             plane_idx,
@@ -739,7 +775,7 @@ pub(crate) fn copy_mc_rect(
             ch,
             mv_x,
             mv_y,
-            &mut c_pred,
+            c_pred,
         );
         let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
         let c_stride = c_plane.stride();
@@ -783,8 +819,10 @@ pub(crate) fn copy_mc_rect_bi(
     weights: (i32, i32),
 ) {
     let (w0, w1) = weights;
-    let mut y0 = vec![0_u8; bw * bh];
-    let mut y1 = vec![0_u8; bw * bh];
+    let mut y0_buf = [0_u8; 256];
+    let mut y1_buf = [0_u8; 256];
+    let y0 = &mut y0_buf[..bw * bh];
+    let y1 = &mut y1_buf[..bw * bh];
     crate::h264::inter::mc_luma_block(
         ref0,
         dst_x as isize,
@@ -793,7 +831,7 @@ pub(crate) fn copy_mc_rect_bi(
         bh,
         mv0.0,
         mv0.1,
-        &mut y0,
+        y0,
     );
     crate::h264::inter::mc_luma_block(
         ref1,
@@ -803,7 +841,7 @@ pub(crate) fn copy_mc_rect_bi(
         bh,
         mv1.0,
         mv1.1,
-        &mut y1,
+        y1,
     );
     let y_plane = &mut dst.buffer.planes_mut()[0];
     let y_stride = y_plane.stride();
@@ -821,9 +859,11 @@ pub(crate) fn copy_mc_rect_bi(
     let ch = bh / 2;
     let cx = dst_x / 2;
     let cy = dst_y / 2;
+    let mut c0_buf = [0_u8; 64];
+    let mut c1_buf = [0_u8; 64];
     for plane_idx in [1_usize, 2] {
-        let mut c0 = vec![0_u8; cw * ch];
-        let mut c1 = vec![0_u8; cw * ch];
+        let c0 = &mut c0_buf[..cw * ch];
+        let c1 = &mut c1_buf[..cw * ch];
         crate::h264::inter::mc_chroma_block(
             ref0,
             plane_idx,
@@ -833,7 +873,7 @@ pub(crate) fn copy_mc_rect_bi(
             ch,
             mv0.0,
             mv0.1,
-            &mut c0,
+            c0,
         );
         crate::h264::inter::mc_chroma_block(
             ref1,
@@ -844,7 +884,7 @@ pub(crate) fn copy_mc_rect_bi(
             ch,
             mv1.0,
             mv1.1,
-            &mut c1,
+            c1,
         );
         let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
         let c_stride = c_plane.stride();
@@ -890,7 +930,8 @@ pub(crate) fn copy_mc_rect_weighted(
     luma_denom: u8,
     chroma_denom: u8,
 ) {
-    let mut y_pred = vec![0_u8; bw * bh];
+    let mut y_buf = [0_u8; 256];
+    let y_pred = &mut y_buf[..bw * bh];
     crate::h264::inter::mc_luma_block(
         src,
         dst_x as isize,
@@ -899,7 +940,7 @@ pub(crate) fn copy_mc_rect_weighted(
         bh,
         mv_x,
         mv_y,
-        &mut y_pred,
+        y_pred,
     );
     let y_plane = &mut dst.buffer.planes_mut()[0];
     let y_stride = y_plane.stride();
@@ -920,8 +961,9 @@ pub(crate) fn copy_mc_rect_weighted(
     let ch = bh / 2;
     let cx = dst_x / 2;
     let cy = dst_y / 2;
+    let mut c_buf = [0_u8; 64];
     for plane_idx in [1_usize, 2] {
-        let mut c_pred = vec![0_u8; cw * ch];
+        let c_pred = &mut c_buf[..cw * ch];
         crate::h264::inter::mc_chroma_block(
             src,
             plane_idx,
@@ -931,7 +973,7 @@ pub(crate) fn copy_mc_rect_weighted(
             ch,
             mv_x,
             mv_y,
-            &mut c_pred,
+            c_pred,
         );
         let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
         let c_stride = c_plane.stride();
@@ -967,8 +1009,10 @@ pub(crate) fn copy_mc_rect_bi_explicit(
     luma_denom: u8,
     chroma_denom: u8,
 ) {
-    let mut y0 = vec![0_u8; bw * bh];
-    let mut y1 = vec![0_u8; bw * bh];
+    let mut y0_buf = [0_u8; 256];
+    let mut y1_buf = [0_u8; 256];
+    let y0 = &mut y0_buf[..bw * bh];
+    let y1 = &mut y1_buf[..bw * bh];
     crate::h264::inter::mc_luma_block(
         ref0,
         dst_x as isize,
@@ -977,7 +1021,7 @@ pub(crate) fn copy_mc_rect_bi_explicit(
         bh,
         mv0.0,
         mv0.1,
-        &mut y0,
+        y0,
     );
     crate::h264::inter::mc_luma_block(
         ref1,
@@ -987,7 +1031,7 @@ pub(crate) fn copy_mc_rect_bi_explicit(
         bh,
         mv1.0,
         mv1.1,
-        &mut y1,
+        y1,
     );
     let y_plane = &mut dst.buffer.planes_mut()[0];
     let y_stride = y_plane.stride();
@@ -1012,9 +1056,11 @@ pub(crate) fn copy_mc_rect_bi_explicit(
     let ch = bh / 2;
     let cx = dst_x / 2;
     let cy = dst_y / 2;
+    let mut c0_buf = [0_u8; 64];
+    let mut c1_buf = [0_u8; 64];
     for plane_idx in [1_usize, 2] {
-        let mut c0 = vec![0_u8; cw * ch];
-        let mut c1 = vec![0_u8; cw * ch];
+        let c0 = &mut c0_buf[..cw * ch];
+        let c1 = &mut c1_buf[..cw * ch];
         crate::h264::inter::mc_chroma_block(
             ref0,
             plane_idx,
@@ -1024,7 +1070,7 @@ pub(crate) fn copy_mc_rect_bi_explicit(
             ch,
             mv0.0,
             mv0.1,
-            &mut c0,
+            c0,
         );
         crate::h264::inter::mc_chroma_block(
             ref1,
@@ -1035,7 +1081,7 @@ pub(crate) fn copy_mc_rect_bi_explicit(
             ch,
             mv1.0,
             mv1.1,
-            &mut c1,
+            c1,
         );
         let c_plane = &mut dst.buffer.planes_mut()[plane_idx];
         let c_stride = c_plane.stride();
