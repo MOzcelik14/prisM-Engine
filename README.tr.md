@@ -1,113 +1,197 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 <p align="center">
-  <img src="assets/prism-engine-logo.svg" alt="prisM. Engine Logo" width="160" />
+  <img src="assets/prism-engine-logo.svg" alt="prisM. Engine Logo" width="148" />
 </p>
 
-# prisM. Engine
+<h1 align="center">prisM. Engine</h1>
 
-> **Durum: Aktif Geliştirme (Faz 0–6 Tamamlandı, Faz 7 Devam Ediyor).**  
-> **prisM. Engine** artık yerel MP4/MOV/fMP4/MKV demuxing, H.264 (Baseline/Main/High) & AAC-LC/PCM çözme/kodlama, A/V senkronizasyonu ve sıfır-kopya GPU düzlem aktarımını desteklemekte olup `triM`, `steM` ve `beaM` entegrasyonları sürmektedir.
+<p align="center">
+  <strong>Yüksek performanslı demuxing, decoding, encoding, A/V senkronizasyonu ve gerçek zamanlı dışa aktarım için sıfır-FFmpeg, saf Rust tabanlı modüler multimedya motoru.</strong>
+</p>
 
-**prisM. Engine**, yüksek performanslı medya işleme için tasarlanmış modüler ve bağımsız bir multimedya motorudur. Öncelikli olarak Rust ile geliştirilmekte olup, **prisM Suite** ekosistemindeki uygulamalar (**triM** — video kurgu, **steM** — ses prodüksiyonu, **beaM** — görüntü işleme) için ortak medya altyapısını sağlamak üzere tasarlanmıştır; uygulamaya özgü iş mantığından tamamen bağımsızdır.
-
----
-
-## Felsefe
-
-- **Rust-öncelikli (Rust-first):** Bellek güvenliği, güçlü tip sistemi, açık sahiplik (ownership) modeli ve öngörülebilir eşzamanlılık (concurrency) ana mimari katmanı oluşturur.
-- **FFI-dostu:** Teknik olarak gerekçelendirildiğinde yerel C/C++ veya platforma özgü hızlandırma kütüphaneleri güvenli Rust sınırları arkasında entegre edilebilir.
-- **FFmpeg-bağımsız:** FFmpeg bir çalışma zamanı (runtime) bağımlılığı **değildir**. Motor hiçbir zaman `ffmpeg`, `ffprobe` veya `ffplay` alt süreçleri (subprocess) başlatmaz.
-- **Modüler ve Çapraz Platform:** Linux, Windows ve macOS üzerinde temiz crate sınırları.
+<p align="center">
+  <a href="https://github.com/MOzcelik14/prisM-Engine/actions/workflows/ci.yml"><img src="https://github.com/MOzcelik14/prisM-Engine/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="MSRV 1.85+" />
+  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="Lisans: MIT OR Apache-2.0" />
+  <img src="https://img.shields.io/badge/ffmpeg-gerekmez-brightgreen.svg" alt="Sıfır FFmpeg Bağımlılığı" />
+</p>
 
 ---
 
-## Mimari Genel Bakış
+**prisM. Engine**, Rust (Edition 2024) ile geliştirilmiş bağımsız ve modüler bir multimedya altyapısıdır. Harici `ffmpeg`, `ffprobe` veya `ffplay` alt süreçleri başlatmadan [**triM**](https://github.com/MOzcelik14/triM) (video düzenleyici), **steM** (ses üretimi) ve **beaM** (görüntü işleme) başta olmak üzere tüm **prisM Suite** ekosistemine güç verir.
+
+## Temel Yetenekler
+
+- **Sıfır FFmpeg Çalışma Zamanı Bağımlılığı** — Yerleşik demuxer, muxer, decoder, encoder, resampler ve renk uzayı dönüştürücüleri belirlenimci hata yönetimi ve işbirlikçi iptal (`CancellationToken`) desteğiyle doğrudan süreç içinde çalışır.
+- **Kare Hassasiyetinde Arama (Frame-Accurate Seek) & A/V Senkronizasyonu** — `MediaSession` ve `PlaybackController`, anahtar kare + hedefe çözme (decode-to-target) araması, ana saat tabanlı ses/video senkronizasyonu ve geç kare atlama yönetimi sunar.
+- **Sıfır-Kopya GPU Aktarımı & Havuzlu Bellek** — `VideoFramePool` ve `UploadView`, kareler arasında YUV/RGBA düzlemlerini yeniden kullanarak scrubbing ve oynatma sırasında bellek ayırma yükünü ortadan kaldırır.
+- **SIMD Hızlandırmalı Renk Dönüşümü ve Ölçekleme** — Çalışma zamanında algılanan AVX2 destekli `yuv420p_to_rgba8` (BT.601, BT.709, BT.2020 dar/tam aralık) ile nearest, bilinear ve bicubic ölçekleme.
+- **Sınırlandırılmış & Panic-Güvenli G/Ç** — Sıkı bellek limitleri, taşma kontrollü zaman tabanı hesaplamaları ve tüm çalışma alanında `missing_docs` + `clippy::pedantic` uyumluluğu.
+
+---
+
+## Desteklenen Formatlar & Kodekler
+
+### Konteynerler
+
+| Format | Demux | Mux | Probe | Notlar |
+| :--- | :---: | :---: | :---: | :--- |
+| **MP4 / MOV / M4A / fMP4** | Evet | Evet | Evet | `Mp4Demuxer`, `Mp4Muxer`, parçalı `moof`/`traf` desteği, kayıpsız remux |
+| **Matroska / WebM** | Evet | — | Evet | `MkvDemuxer` (EBML/Cluster ayrıştırma, Cues arama, MKV → MP4 remux) |
+| **WAV** | Evet | — | Evet | `WavDemuxer` (tam sayı PCM & IEEE float) |
+| **FLAC** | Evet | — | Evet | `FlacDemuxer` |
+| **Ogg** | Evet | — | Evet | `OggDemuxer` (Vorbis, FLAC, Opus paketleme & granule arama) |
+| **MP3** | Evet | — | Evet | `Mp3Demuxer` (ID3v2 atlama + MPEG kare/Xing/VBRI başlık ayrıştırma) |
+
+### Video Kodekleri
+
+| Kodek | Çözme | Kodlama | Detaylar |
+| :--- | :---: | :---: | :--- |
+| **H.264 / AVC** | Evet | Evet | Yerleşik Baseline, Main & High profil çözücü (CAVLC & CABAC, B-kareler, 8×8 dönüşüm, deblocking, havuzlu DPB) + yerleşik H.264 kodlayıcı |
+
+### Ses Kodekleri
+
+| Kodek | Çözme | Kodlama | Detaylar |
+| :--- | :---: | :---: | :--- |
+| **AAC-LC** | Evet | Evet | Yerleşik AAC-LC çözücü (MDCT/IMDCT, TNS, Huffman tabloları) + yerleşik AAC-LC kodlayıcı |
+| **PCM** | Evet | Evet | S16LE, S24LE, S32LE, F32LE planar ve interleaved |
+| **FLAC** | Evet | — | Yerleşik saf Rust FLAC çözücü |
+| **MP3** | Evet | — | Saf Rust MPEG-1/2 Layer III çözücü (`symphonia-bundle-mp3`) |
+| **Vorbis** | Evet | — | Saf Rust Ogg & Matroska Vorbis çözücü (`symphonia-codec-vorbis`) |
+| **ALAC** | Evet | — | Saf Rust Apple Lossless çözücü (`symphonia-codec-alac`) |
+
+---
+
+## Mimari
 
 ```text
 Uygulama (triM / steM / beaM / ...)
-    |
-    v
-prisM. Engine Genel API (planlanan)
-    |
-    +---- media-container (Demuxer / Muxer / Probe arayüzleri)
-    +---- media-codecs    (Decoder / Encoder / Registry)
-    +---- media-video     (VideoFrame / Plane / PixelFormat)
-    +---- media-audio     (AudioFrame / AudioBuffer / SampleFormat)
-    +---- media-io        (MediaSource / FileSource / MemorySource / ByteReader)
-    |
-    v
-media-core (Packet / Frame / TimeBase / Timestamp / Stream / MediaInfo / MediaError)
+    │
+    ▼
+media-engine      Üst düzey MediaSession, ExportSession, PlaybackController, Remuxer, CancellationToken
+    ├── media-container   Demuxer / Muxer / Probe arayüzleri (MP4, MOV, fMP4, MKV, WAV, FLAC, Ogg, MP3)
+    ├── media-codecs      Decoder / Encoder / CodecRegistry (H.264, AAC, PCM, FLAC, MP3, Vorbis, ALAC)
+    ├── media-video       VideoFrame, VideoFramePool, UploadView, PixelFormat, AVX2 YUV→RGBA, Ölçekleyici
+    ├── media-audio       AudioFrame, AudioBuffer, SampleFormat, ChannelLayout, Windowed-Sinc Resampler
+    └── media-io          MediaSource, FileSource, MemorySource, StreamSource, ByteReader, BitReader
+    │
+    ▼
+media-core        Packet, FrameInfo, TimeBase, Timestamp, Stream, MediaInfo, MediaError
 ```
 
-Ayrıntılı teknik açıklamalar için [ARCHITECTURE.tr.md](ARCHITECTURE.tr.md) belgesine bakınız.
+### Çalışma Alanı Paketleri (Crates)
 
-### Workspace Crate'leri
+| Paket | Sorumluluk |
+| :--- | :--- |
+| [`media-core`](crates/media-core) | Konteyner ve kodek bağımsız temel tipler (`Packet`, `CodecId`, `TimeBase`, `Timestamp`, `MediaInfo`, `MediaError`) |
+| [`media-io`](crates/media-io) | Aranabilir/akış tabanlı G/Ç kaynakları (`FileSource`, `MemorySource`, `StreamSource`), `ByteReader`, `BitReader` |
+| [`media-container`](crates/media-container) | Format algılama (`probe_container`), `Demuxer`/`Muxer` trait'leri, MP4/MOV/fMP4/MKV/WAV/FLAC/Ogg/MP3 |
+| [`media-video`](crates/media-video) | Video düzlemleri, `VideoFramePool`, sıfır-kopya `UploadView`, AVX2 YUV420p → RGBA8, ölçekleme |
+| [`media-audio`](crates/media-audio) | Interleaved/planar ses kareleri, format dönüşümü, windowed-sinc yeniden örnekleme |
+| [`media-codecs`](crates/media-codecs) | `Decoder`/`Encoder` trait'leri, `CodecRegistry`, yerleşik H.264/AAC/PCM/FLAC + Symphonia MP3/Vorbis/ALAC |
+| [`media-engine`](crates/media-engine) | Birleşik `MediaSession`, `ExportSession`, `PlaybackController`, `remux_to_mp4`, `CancellationToken` |
 
-| Crate | Sorumluluk | Mevcut Durum |
-| :--- | :--- | :--- |
-| `media-core` | Temel tipler (`Packet`, `Frame`, `TimeBase`, `Timestamp`, `Stream`, `MediaInfo`, `MediaError`) | Faz 0 tamamlandı |
-| `media-io` | G/Ç arayüzleri, okuyucular ve bit akışı ayrıştırıcı (`MediaSource`, `FileSource`, `MemorySource`, `StreamSource`, `ByteReader`, `BitReader`) | Faz 1 tamamlandı |
-| `media-engine` | Üst seviye oturum arayüzü (`MediaSession`, kare-hassas arama, `CancellationToken`) | Faz 4 tamamlandı |
-| `media-container` | Kapsayıcı arayüzleri ve MP4/MOV demuxer (`Demuxer`, `Muxer`, `ProbeResult`, `Mp4Demuxer`, `probe_mp4`) | Faz 2 tamamlandı |
-| `media-video` | Video tamponları ve formatları (`VideoFrame`, `Plane`, `PixelFormat`, `ColorSpace`) | Faz 0 tamamlandı |
-| `media-audio` | Ses tamponları ve formatları (`AudioFrame`, `AudioBuffer`, `SampleFormat`, `ChannelLayout`) | Faz 0 tamamlandı |
-| `media-codecs` | Kodek arayüzleri ve kayıt defteri (`Decoder`, `Encoder`, `CodecRegistry`) | Faz 0 arayüzleri |
-
-> Not: `media-ffi` crate'i, somut bir yabancı kütüphane entegrasyon ihtiyacı doğana kadar bilinçli olarak ertelenmiştir.
+Detaylı teknik mimari için [ARCHITECTURE.md](ARCHITECTURE.md) dosyasına göz atabilirsiniz.
 
 ---
 
-## Mevcut Uygulama Durumu
+## Hızlı Başlangıç
 
-- **Tamamlananlar:** Cargo workspace (Rust edition 2024), temel veri tipleri, taşma korumalı zaman tabanı (`TimeBase`) dönüştürme, sınırlı bellek tahsisli G/Ç okuyucuları, boyut doğrulamalı video/ses çerçeve (frame) tahsisi, kapsayıcı/kodek arayüz sınırları, birim/entegrasyon testleri ve Linux CI.
-- **Henüz geliştirilmemiş olanlar:** MP4/MOV demuxing, H.264/AVC çözme (decoding), ses çözme, kodlama (encoding), piksel/renk uzayı dönüşüm hatları ve donanım hızlandırma.
+Gerekli paketleri `Cargo.toml` dosyanıza ekleyin:
+
+```toml
+[dependencies]
+media-core = { git = "https://github.com/MOzcelik14/prisM-Engine.git", branch = "main" }
+media-engine = { git = "https://github.com/MOzcelik14/prisM-Engine.git", branch = "main" }
+media-video = { git = "https://github.com/MOzcelik14/prisM-Engine.git", branch = "main" }
+```
+
+### Medya Dosyası Açma, Kare Hassasiyetinde Arama ve Çözme
+
+```rust
+use std::time::Duration;
+use media_core::{MediaType, Timestamp};
+use media_engine::MediaSession;
+use media_video::VideoFramePool;
+
+fn main() -> media_core::Result<()> {
+    let mut session = MediaSession::open_path_builtin("sample.mp4")?;
+    let video_stream = session
+        .media_info()
+        .streams
+        .iter()
+        .find(|s| s.media_type == MediaType::Video)
+        .expect("video stream");
+
+    let stream_id = video_stream.id;
+    let target = Timestamp::from_duration(Duration::from_secs(5), video_stream.time_base)?;
+    session.seek_frame_accurate(stream_id, target, None)?;
+
+    let pool = VideoFramePool::default();
+    let rgba_frame = session.next_video_frame_rgba_pooled(&pool, None)?;
+    println!("Çözülen RGBA kare: {}x{}", rgba_frame.width(), rgba_frame.height());
+    Ok(())
+}
+```
+
+### MP4 Kodlama ve Dışa Aktarım
+
+```rust
+use media_core::{FrameInfo, TimeBase};
+use media_engine::{ExportConfig, ExportSession};
+use media_video::{PixelFormat, VideoFrame};
+
+fn export_clip(path: &str) -> media_core::Result<()> {
+    let mut config = ExportConfig::new(1280, 720, 30, 1);
+    config.audio = None; // veya AAC/PCM ses dışa aktarımı yapılandırın
+
+    let mut export = ExportSession::create(path, config)?;
+    let tb = TimeBase::new(1, 30)?;
+
+    for pts in 0..30_i64 {
+        let mut info = FrameInfo::new(tb);
+        info.pts = Some(pts);
+        info.duration = Some(1);
+        let frame = VideoFrame::allocate(1280, 720, PixelFormat::Yuv420p, info)?;
+        export.push_video(&frame, None)?;
+    }
+
+    let stats = export.finish(None)?;
+    println!("{} video karesi dışa aktarıldı", stats.video_frames);
+    Ok(())
+}
+```
 
 ---
 
 ## Derleme ve Test
 
-### Gereksinimler
-
-- Kararlı (Stable) Rust araç zinciri (MSRV 1.85+, `rust-toolchain.toml` ile `stable`)
-- `rustfmt` ve `clippy`
-
-### Komutlar
+**Gereksinimler:** Kararlı Rust araç zinciri (MSRV **1.85+**, Edition 2024), `rustfmt` ve `clippy`.
 
 ```bash
-# Biçimlendirme kontrolü
+# Format kontrolü
 cargo fmt --all -- --check
 
-# Uyarıları hata kabul ederek Clippy çalıştırma
+# Tüm hedeflerde sıkı Clippy denetimi
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Tüm workspace crate'lerini derleme
-cargo build --workspace --all-targets
-
-# Birim ve entegrasyon testlerini çalıştırma
+# Birim, entegrasyon ve gerçek medya testleri
 cargo test --workspace --all-targets
 
-# Dokümantasyon testlerini çalıştırma
+# Dokümantasyon testleri
 cargo test --doc --workspace
 ```
 
 ---
 
-## Yol Haritası
+## Katkıda Bulunma & Güvenlik
 
-**Faz 1 (Medya G/Ç)**, **Faz 2 (MP4/MOV Demuxing)** ve **Faz 3 (H.264/AVC 8-bit 4:2:0 Decoding)** adımlarını içeren aşamalı geliştirme planı için [ROADMAP.tr.md](ROADMAP.tr.md) belgesine bakınız.
-
----
-
-## Katkıda Bulunma
-
-Katkılar hem İngilizce hem de Türkçe olarak memnuniyetle karşılanır. Pull request açmadan önce lütfen [CONTRIBUTING.tr.md](CONTRIBUTING.tr.md) ve [SECURITY.tr.md](SECURITY.tr.md) belgelerini okuyunuz.
-
----
+Katkılar hem İngilizce hem Türkçe olarak kabul edilir. Pull request açmadan önce [CONTRIBUTING.md](CONTRIBUTING.md) ve [SECURITY.md](SECURITY.md) belgelerini inceleyin.
 
 ## Lisans
 
-Bu proje, tercihinize göre aşağıdaki iki lisanstan biri altında lisanslanmıştır:
+Aşağıdaki lisanslardan dilediğiniz biri kapsamında çift lisanslıdır:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
