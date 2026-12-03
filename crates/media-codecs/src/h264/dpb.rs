@@ -51,6 +51,11 @@ impl DecodedPictureBuffer {
         self.refs.clear();
     }
 
+    /// Drains all reference frames so the caller can recycle their pixel buffers.
+    pub fn drain_frames(&mut self) -> impl Iterator<Item = VideoFrame> + '_ {
+        self.refs.drain(..).map(|r| r.frame)
+    }
+
     /// Inserts a newly decoded reference picture at index 0 (most recent),
     /// evicting the oldest reference if full (sliding window).
     pub fn push_reference(&mut self, frame: VideoFrame, frame_num: u32, poc: i32) {
@@ -65,15 +70,30 @@ impl DecodedPictureBuffer {
         poc: i32,
         col_zero: Vec<[bool; 16]>,
     ) {
-        if self.refs.len() >= self.max_ref_frames {
-            self.refs.pop_back();
-        }
+        let _ = self.push_reference_with_col_evict(frame, frame_num, poc, col_zero);
+    }
+
+    /// Inserts a newly decoded reference picture, returning any evicted oldest frame
+    /// for buffer pooling.
+    pub fn push_reference_with_col_evict(
+        &mut self,
+        frame: VideoFrame,
+        frame_num: u32,
+        poc: i32,
+        col_zero: Vec<[bool; 16]>,
+    ) -> Option<VideoFrame> {
+        let evicted = if self.refs.len() >= self.max_ref_frames {
+            self.refs.pop_back().map(|r| r.frame)
+        } else {
+            None
+        };
         self.refs.push_front(ReferenceFrame {
             frame,
             frame_num,
             poc,
             col_zero,
         });
+        evicted
     }
 
     /// Returns the raw DPB reference at `ref_idx` (`0` = most recently decoded).

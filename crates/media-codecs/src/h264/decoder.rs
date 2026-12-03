@@ -4,12 +4,13 @@ use std::collections::{HashMap, VecDeque};
 
 use media_core::{CodecId, CodecParameters, FrameInfo, MediaError, Packet, Result};
 use media_io::BitReader;
-use media_video::{PixelFormat, Plane, VideoFrame};
+use media_video::{FramePool, PixelFormat, Plane, VideoFrame, VideoFramePool};
 
 use crate::decoder::{DecodedFrame, Decoder};
 use crate::h264::cabac::CabacDecoder;
 use crate::h264::cabac_mb::{
-    BSliceInfo, PSliceInfo, decode_cabac_b_slice, decode_cabac_i_slice, decode_cabac_p_slice,
+    BSliceInfo, CabacMbState, PSliceInfo, decode_cabac_b_slice, decode_cabac_i_slice_with_state,
+    decode_cabac_p_slice,
 };
 use crate::h264::deblock::deblock_frame;
 use crate::h264::dpb::DecodedPictureBuffer;
@@ -75,6 +76,8 @@ pub struct H264Decoder {
     prev_poc_msb: i32,
     prev_poc_lsb: u32,
     flushed: bool,
+    frame_pool: VideoFramePool,
+    cabac_state: CabacMbState,
 }
 
 impl H264Decoder {
@@ -95,6 +98,8 @@ impl H264Decoder {
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
             flushed: false,
+            frame_pool: VideoFramePool::new(8, 64 * 1024 * 1024),
+            cabac_state: CabacMbState::default(),
         };
 
         if !params.extra_data.is_empty() {
@@ -244,7 +249,7 @@ impl H264Decoder {
         let mb_h = (sps.pic_height_in_map_units_minus1 + 1) as usize;
         let total_mbs = mb_w * mb_h;
 
-        let mut frame = VideoFrame::allocate(
+        let mut frame = self.frame_pool.acquire(
             sps.coded_width(),
             sps.coded_height(),
             PixelFormat::Yuv420p,
@@ -295,12 +300,14 @@ impl H264Decoder {
         deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
 
         if hdr.nal_ref_idc != 0 {
-            self.dpb.push_reference_with_col(
+            if let Some(evicted) = self.dpb.push_reference_with_col_evict(
                 frame.clone(),
                 slice.frame_num,
                 cur_poc,
                 mb_ctx.compute_col_zero(),
-            );
+            ) {
+                self.frame_pool.release(evicted);
+            }
         }
 
         let out_frame = crop_yuv420p_frame(frame, crop, crop_frame_unit, width, height)?;
@@ -309,7 +316,7 @@ impl H264Decoder {
     }
 
     fn decode_slice_body(
-        &self,
+        &mut self,
         br: &mut BitReader<'_>,
         slice: &SliceHeader,
         cfg: &SliceDecodeCfg,
@@ -329,12 +336,13 @@ impl H264Decoder {
             let remaining = br.read_aligned_bytes(br.bytes_remaining())?;
             let mut cabac = CabacDecoder::new(remaining)?;
             match slice.slice_type {
-                SliceType::I => decode_cabac_i_slice(
+                SliceType::I => decode_cabac_i_slice_with_state(
                     &mut cabac,
                     frame,
                     mb_ctx,
                     total_mbs,
                     cfg.transform_8x8_mode_flag,
+                    &mut self.cabac_state,
                 ),
                 SliceType::P => {
                     let (ref_l0, _) =
@@ -347,7 +355,14 @@ impl H264Decoder {
                         transform_8x8_mode_flag: cfg.transform_8x8_mode_flag,
                         pred_weight_table: slice.pred_weight_table.as_ref(),
                     };
-                    decode_cabac_p_slice(&mut cabac, frame, &info, mb_ctx, total_mbs)
+                    decode_cabac_p_slice(
+                        &mut cabac,
+                        frame,
+                        &info,
+                        mb_ctx,
+                        total_mbs,
+                        &mut self.cabac_state,
+                    )
                 }
                 SliceType::B => {
                     let (ref_l0, ref_l1) =
@@ -366,7 +381,14 @@ impl H264Decoder {
                         transform_8x8_mode_flag: cfg.transform_8x8_mode_flag,
                         pred_weight_table: slice.pred_weight_table.as_ref(),
                     };
-                    decode_cabac_b_slice(&mut cabac, frame, &info, mb_ctx, total_mbs)
+                    decode_cabac_b_slice(
+                        &mut cabac,
+                        frame,
+                        &info,
+                        mb_ctx,
+                        total_mbs,
+                        &mut self.cabac_state,
+                    )
                 }
                 _ => unreachable!(),
             }
@@ -454,7 +476,9 @@ impl Decoder for H264Decoder {
     fn reset(&mut self) {
         self.pending_frames.clear();
         self.reorder_buf.clear();
-        self.dpb.clear();
+        for frame in self.dpb.drain_frames() {
+            self.frame_pool.release(frame);
+        }
         self.prev_poc_msb = 0;
         self.prev_poc_lsb = 0;
         self.flushed = false;

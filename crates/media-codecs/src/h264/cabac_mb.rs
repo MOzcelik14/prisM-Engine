@@ -75,7 +75,7 @@ pub(crate) struct BSliceInfo<'a> {
     pub pred_weight_table: Option<&'a PredWeightTable>,
 }
 
-struct CabacMbState {
+pub(crate) struct CabacMbState {
     mb_w: usize,
     transform_8x8_mode_flag: bool,
     ctxs: [ContextModel; CABAC_NUM_CONTEXTS],
@@ -94,6 +94,29 @@ struct CabacMbState {
     cbf_chroma_ac: Vec<[[bool; 4]; 2]>,
 }
 
+impl Default for CabacMbState {
+    fn default() -> Self {
+        Self {
+            mb_w: 0,
+            transform_8x8_mode_flag: false,
+            ctxs: [ContextModel::init(0, 0, 26); 460],
+            mb_kind: Vec::new(),
+            is_8x8_dct: Vec::new(),
+            cbp_luma: Vec::new(),
+            cbp_chroma: Vec::new(),
+            chroma_mode: Vec::new(),
+            prev_qp_delta_nz: false,
+            abs_mvd_x: [Vec::new(), Vec::new()],
+            abs_mvd_y: [Vec::new(), Vec::new()],
+            is_direct_blk: Vec::new(),
+            cbf_luma_dc: Vec::new(),
+            cbf_luma: Vec::new(),
+            cbf_chroma_dc: Vec::new(),
+            cbf_chroma_ac: Vec::new(),
+        }
+    }
+}
+
 impl CabacMbState {
     fn new(
         mb_w: usize,
@@ -103,27 +126,80 @@ impl CabacMbState {
         slice_qp: i32,
         transform_8x8_mode_flag: bool,
     ) -> Self {
+        let mut st = Self::default();
+        st.prepare(
+            mb_w,
+            total_mbs,
+            slice_type,
+            cabac_init_idc,
+            slice_qp,
+            transform_8x8_mode_flag,
+        );
+        st
+    }
+
+    fn prepare(
+        &mut self,
+        mb_w: usize,
+        total_mbs: usize,
+        slice_type: SliceType,
+        cabac_init_idc: u8,
+        slice_qp: i32,
+        transform_8x8_mode_flag: bool,
+    ) {
         let default_kind = match slice_type {
             SliceType::B => CabacMbKind::BSkip,
             _ => CabacMbKind::PSkip,
         };
-        Self {
-            mb_w,
-            transform_8x8_mode_flag,
-            ctxs: init_cabac_contexts(slice_type, cabac_init_idc, slice_qp),
-            mb_kind: vec![default_kind; total_mbs],
-            is_8x8_dct: vec![false; total_mbs],
-            cbp_luma: vec![0; total_mbs],
-            cbp_chroma: vec![0; total_mbs],
-            chroma_mode: vec![0; total_mbs],
-            prev_qp_delta_nz: false,
-            abs_mvd_x: [vec![[0; 16]; total_mbs], vec![[0; 16]; total_mbs]],
-            abs_mvd_y: [vec![[0; 16]; total_mbs], vec![[0; 16]; total_mbs]],
-            is_direct_blk: vec![[false; 16]; total_mbs],
-            cbf_luma_dc: vec![false; total_mbs],
-            cbf_luma: vec![[false; 16]; total_mbs],
-            cbf_chroma_dc: vec![[false; 2]; total_mbs],
-            cbf_chroma_ac: vec![[[false; 4]; 2]; total_mbs],
+        self.mb_w = mb_w;
+        self.transform_8x8_mode_flag = transform_8x8_mode_flag;
+        self.ctxs = init_cabac_contexts(slice_type, cabac_init_idc, slice_qp);
+        self.prev_qp_delta_nz = false;
+
+        if self.mb_kind.len() == total_mbs {
+            self.mb_kind.fill(default_kind);
+            self.is_8x8_dct.fill(false);
+            self.cbp_luma.fill(0);
+            self.cbp_chroma.fill(0);
+            self.chroma_mode.fill(0);
+            self.abs_mvd_x[0].fill([0; 16]);
+            self.abs_mvd_x[1].fill([0; 16]);
+            self.abs_mvd_y[0].fill([0; 16]);
+            self.abs_mvd_y[1].fill([0; 16]);
+            self.is_direct_blk.fill([false; 16]);
+            self.cbf_luma_dc.fill(false);
+            self.cbf_luma.fill([false; 16]);
+            self.cbf_chroma_dc.fill([false; 2]);
+            self.cbf_chroma_ac.fill([[false; 4]; 2]);
+        } else {
+            self.mb_kind.resize(total_mbs, default_kind);
+            self.mb_kind.fill(default_kind);
+            self.is_8x8_dct.resize(total_mbs, false);
+            self.is_8x8_dct.fill(false);
+            self.cbp_luma.resize(total_mbs, 0);
+            self.cbp_luma.fill(0);
+            self.cbp_chroma.resize(total_mbs, 0);
+            self.cbp_chroma.fill(0);
+            self.chroma_mode.resize(total_mbs, 0);
+            self.chroma_mode.fill(0);
+            self.abs_mvd_x[0].resize(total_mbs, [0; 16]);
+            self.abs_mvd_x[0].fill([0; 16]);
+            self.abs_mvd_x[1].resize(total_mbs, [0; 16]);
+            self.abs_mvd_x[1].fill([0; 16]);
+            self.abs_mvd_y[0].resize(total_mbs, [0; 16]);
+            self.abs_mvd_y[0].fill([0; 16]);
+            self.abs_mvd_y[1].resize(total_mbs, [0; 16]);
+            self.abs_mvd_y[1].fill([0; 16]);
+            self.is_direct_blk.resize(total_mbs, [false; 16]);
+            self.is_direct_blk.fill([false; 16]);
+            self.cbf_luma_dc.resize(total_mbs, false);
+            self.cbf_luma_dc.fill(false);
+            self.cbf_luma.resize(total_mbs, [false; 16]);
+            self.cbf_luma.fill([false; 16]);
+            self.cbf_chroma_dc.resize(total_mbs, [false; 2]);
+            self.cbf_chroma_dc.fill([false; 2]);
+            self.cbf_chroma_ac.resize(total_mbs, [[false; 4]; 2]);
+            self.cbf_chroma_ac.fill([[false; 4]; 2]);
         }
     }
 
@@ -264,11 +340,37 @@ pub fn decode_cabac_i_slice(
         mb_ctx.qp,
         transform_8x8_mode_flag,
     );
+    decode_cabac_i_slice_with_state(
+        cabac,
+        frame,
+        mb_ctx,
+        total_mbs,
+        transform_8x8_mode_flag,
+        &mut st,
+    )
+}
+
+pub(crate) fn decode_cabac_i_slice_with_state(
+    cabac: &mut CabacDecoder<'_>,
+    frame: &mut VideoFrame,
+    mb_ctx: &mut MacroblockContext,
+    total_mbs: usize,
+    transform_8x8_mode_flag: bool,
+    st: &mut CabacMbState,
+) -> Result<()> {
+    st.prepare(
+        mb_ctx.mb_w,
+        total_mbs,
+        SliceType::I,
+        0,
+        mb_ctx.qp,
+        transform_8x8_mode_flag,
+    );
     for mb_idx in 0..total_mbs {
         let mb_x = mb_idx % mb_ctx.mb_w;
         let mb_y = mb_idx / mb_ctx.mb_w;
-        let mb_type = decode_i_slice_mb_type(cabac, &mut st, mb_x, mb_y)?;
-        decode_cabac_intra_mb(cabac, &mut st, frame, mb_ctx, mb_idx, mb_x, mb_y, mb_type)?;
+        let mb_type = decode_i_slice_mb_type(cabac, st, mb_x, mb_y)?;
+        decode_cabac_intra_mb(cabac, st, frame, mb_ctx, mb_idx, mb_x, mb_y, mb_type)?;
         let eos = cabac.decode_terminate()?;
         if eos == 1 {
             break;
@@ -284,8 +386,9 @@ pub(crate) fn decode_cabac_p_slice(
     info: &PSliceInfo<'_>,
     mb_ctx: &mut MacroblockContext,
     total_mbs: usize,
+    st: &mut CabacMbState,
 ) -> Result<()> {
-    let mut st = CabacMbState::new(
+    st.prepare(
         mb_ctx.mb_w,
         total_mbs,
         SliceType::P,
@@ -296,7 +399,7 @@ pub(crate) fn decode_cabac_p_slice(
     for mb_idx in 0..total_mbs {
         let mb_x = mb_idx % mb_ctx.mb_w;
         let mb_y = mb_idx / mb_ctx.mb_w;
-        if decode_mb_skip_flag(cabac, &mut st, mb_x, mb_y)? {
+        if decode_mb_skip_flag(cabac, st, mb_x, mb_y)? {
             let (mv_x, mv_y) = mb_ctx.predict_mv_pskip(mb_x, mb_y);
             mb_ctx.set_rect_mv_list(0, mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), 0);
             mb_ctx.mb_is_intra[mb_idx] = false;
@@ -314,12 +417,10 @@ pub(crate) fn decode_cabac_p_slice(
         } else {
             let b0 = cabac.decode_decision(&mut st.ctxs[14])?;
             if b0 == 0 {
-                decode_cabac_inter_mb(cabac, &mut st, frame, info, mb_ctx, mb_idx, mb_x, mb_y)?;
+                decode_cabac_inter_mb(cabac, st, frame, info, mb_ctx, mb_idx, mb_x, mb_y)?;
             } else {
-                let intra_type = decode_p_intra_mb_type(cabac, &mut st)?;
-                decode_cabac_intra_mb(
-                    cabac, &mut st, frame, mb_ctx, mb_idx, mb_x, mb_y, intra_type,
-                )?;
+                let intra_type = decode_p_intra_mb_type(cabac, st)?;
+                decode_cabac_intra_mb(cabac, st, frame, mb_ctx, mb_idx, mb_x, mb_y, intra_type)?;
             }
         }
         let eos = cabac.decode_terminate()?;
@@ -337,8 +438,9 @@ pub(crate) fn decode_cabac_b_slice(
     info: &BSliceInfo<'_>,
     mb_ctx: &mut MacroblockContext,
     total_mbs: usize,
+    st: &mut CabacMbState,
 ) -> Result<()> {
-    let mut st = CabacMbState::new(
+    st.prepare(
         mb_ctx.mb_w,
         total_mbs,
         SliceType::B,
@@ -349,13 +451,13 @@ pub(crate) fn decode_cabac_b_slice(
     for mb_idx in 0..total_mbs {
         let mb_x = mb_idx % mb_ctx.mb_w;
         let mb_y = mb_idx / mb_ctx.mb_w;
-        if decode_b_mb_skip_flag(cabac, &mut st, mb_x, mb_y)? {
+        if decode_b_mb_skip_flag(cabac, st, mb_x, mb_y)? {
             st.mark_skip(mb_idx, CabacMbKind::BSkip);
             mb_ctx.mb_is_intra[mb_idx] = false;
             mb_ctx.mb_qps[mb_idx] = mb_ctx.qp as u8;
             apply_direct_16x16(frame, info, mb_ctx, mb_idx, mb_x, mb_y)?;
         } else {
-            let mb_type = decode_b_slice_mb_type(cabac, &mut st, mb_x, mb_y)?;
+            let mb_type = decode_b_slice_mb_type(cabac, st, mb_x, mb_y)?;
             match mb_type {
                 0 => {
                     st.mb_kind[mb_idx] = CabacMbKind::BDirect;
@@ -366,7 +468,7 @@ pub(crate) fn decode_cabac_b_slice(
                     apply_direct_16x16(frame, info, mb_ctx, mb_idx, mb_x, mb_y)?;
                     decode_cabac_inter_residual(
                         cabac,
-                        &mut st,
+                        st,
                         frame,
                         mb_ctx,
                         mb_idx,
@@ -377,13 +479,13 @@ pub(crate) fn decode_cabac_b_slice(
                 }
                 1..=22 => {
                     decode_cabac_b_inter_mb(
-                        cabac, &mut st, frame, info, mb_ctx, mb_idx, mb_x, mb_y, mb_type,
+                        cabac, st, frame, info, mb_ctx, mb_idx, mb_x, mb_y, mb_type,
                     )?;
                 }
                 23..=48 => {
                     decode_cabac_intra_mb(
                         cabac,
-                        &mut st,
+                        st,
                         frame,
                         mb_ctx,
                         mb_idx,
