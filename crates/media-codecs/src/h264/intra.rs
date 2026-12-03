@@ -111,21 +111,9 @@ pub fn predict_intra_16x16(
             let mut h_sum = 0_i32;
             let mut v_sum = 0_i32;
             for x in 0..7 {
-                let x_idx = x + 1;
-                let left_val = if x == 6 {
-                    i32::from(tl)
-                } else {
-                    i32::from(top[6 - x])
-                };
-                let x_factor = i32::try_from(x_idx).unwrap_or(0);
-                h_sum += x_factor * (i32::from(top[8 + x]) - left_val);
-
-                let top_val = if x == 6 {
-                    i32::from(tl)
-                } else {
-                    i32::from(left[6 - x])
-                };
-                v_sum += x_factor * (i32::from(left[8 + x]) - top_val);
+                let x_factor = i32::try_from(x + 1).unwrap_or(0);
+                h_sum += x_factor * (i32::from(top[8 + x]) - i32::from(top[6 - x]));
+                v_sum += x_factor * (i32::from(left[8 + x]) - i32::from(left[6 - x]));
             }
             h_sum += 8 * (i32::from(top[15]) - i32::from(tl));
             v_sum += 8 * (i32::from(left[15]) - i32::from(tl));
