@@ -122,8 +122,8 @@ impl AacEncoder {
     fn encode_next_chunk(&mut self) {
         let ch_count = self.fifo.len();
         let mut cur_channels = Vec::with_capacity(ch_count);
-        for ch in 0..ch_count {
-            let chunk: Vec<f32> = self.fifo[ch].drain(..AAC_FRAME_SAMPLES).collect();
+        for ch_fifo in &mut self.fifo {
+            let chunk: Vec<f32> = ch_fifo.drain(..AAC_FRAME_SAMPLES).collect();
             cur_channels.push(chunk);
         }
 
