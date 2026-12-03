@@ -399,6 +399,7 @@ fn parse_stsd<S: MediaSource>(
         b"mp4a" => CodecId::Aac,
         b"Opus" => CodecId::Opus,
         b"fLaC" => CodecId::Flac,
+        b"alac" => CodecId::Alac,
         b"lpcm" | b"sowt" | b"twos" => CodecId::Pcm,
         other => CodecId::Unknown(String::from_utf8_lossy(other).into_owned()),
     };
@@ -470,14 +471,16 @@ fn parse_stsd<S: MediaSource>(
                     break;
                 };
                 let child_end = child.end_offset().unwrap_or(entry_end).min(entry_end);
-                if &child.fourcc == b"esds"
+                if (&child.fourcc == b"esds" || &child.fourcc == b"alac")
                     && let Some(payload_len) = child.payload_size()
                 {
                     let len = usize::try_from(payload_len).map_err(|_| {
-                        MediaError::InvalidData("esds size overflows usize".to_owned())
+                        MediaError::InvalidData("audio config box size overflows usize".to_owned())
                     })?;
                     let payload = reader.read_vec_bounded(len, MAX_METADATA_BOX_BYTES)?;
-                    if let Some(asc) = parse_esds_audio_specific_config(&payload) {
+                    if &child.fourcc == b"alac" {
+                        params.extra_data = payload;
+                    } else if let Some(asc) = parse_esds_audio_specific_config(&payload) {
                         params.extra_data = asc;
                     }
                 }

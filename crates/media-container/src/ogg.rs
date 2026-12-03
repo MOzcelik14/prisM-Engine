@@ -63,6 +63,23 @@ impl<S: MediaSource> OggDemuxer<S> {
                     (u32::from(si[10]) << 12) | (u32::from(si[11]) << 4) | (u32::from(si[12]) >> 4);
                 let ch = u16::from(((si[12] >> 1) & 0x07) + 1);
                 (CodecId::Flac, sr.max(1), ch, si.to_vec(), 1_usize)
+            } else if first.data.starts_with(b"\x01vorbis") && first.data.len() >= 30 {
+                let ch = u16::from(first.data[11]).max(1);
+                let sr = u32::from_le_bytes([
+                    first.data[12],
+                    first.data[13],
+                    first.data[14],
+                    first.data[15],
+                ])
+                .max(1);
+                let mut extra = first.data.clone();
+                if let Some(setup) = raw_packets
+                    .iter()
+                    .find(|pkt| pkt.data.starts_with(b"\x05vorbis"))
+                {
+                    extra.extend_from_slice(&setup.data);
+                }
+                (CodecId::Vorbis, sr, ch, extra, 3_usize)
             } else {
                 return Err(MediaError::UnsupportedFormat(
                     "unsupported Ogg elementary stream".to_owned(),

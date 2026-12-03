@@ -57,3 +57,39 @@ fn ogg_demuxer_probes_reads_and_seeks_opus() {
     let p_seek = demux.next_packet().expect("pkt after seek");
     assert_eq!(p_seek.pts, Some(960));
 }
+
+#[test]
+fn ogg_demuxer_probes_and_reads_vorbis_headers() {
+    let mut vorbis_id = Vec::from(&b"\x01vorbis"[..]);
+    vorbis_id.extend_from_slice(&0_u32.to_le_bytes()); // version = 0
+    vorbis_id.push(2); // channels = 2
+    vorbis_id.extend_from_slice(&44_100_u32.to_le_bytes()); // sample_rate
+    vorbis_id.extend_from_slice(&[0; 12]); // bitrates
+    vorbis_id.push(0x88); // blocksize 0/1
+    vorbis_id.push(1); // framing
+
+    let mut vorbis_comment = Vec::from(&b"\x03vorbis"[..]);
+    vorbis_comment.extend_from_slice(&[0; 8]);
+
+    let mut vorbis_setup = Vec::from(&b"\x05vorbis"[..]);
+    vorbis_setup.extend_from_slice(&[0x01, 0x02, 0x03]);
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&build_ogg_page(0, 0, &vorbis_id, 0x02));
+    raw.extend_from_slice(&build_ogg_page(0, 1, &vorbis_comment, 0x00));
+    raw.extend_from_slice(&build_ogg_page(0, 2, &vorbis_setup, 0x00));
+    raw.extend_from_slice(&build_ogg_page(1024, 3, &[0xAA, 0xBB], 0x04));
+
+    let mut demux = open_demuxer(MemorySource::from_vec(raw)).expect("open vorbis ogg");
+    let stream = &demux.media_info().streams[0];
+    assert_eq!(stream.codec.codec_id, CodecId::Vorbis);
+    let audio = stream.codec.audio.as_ref().expect("audio params");
+    assert_eq!(audio.sample_rate, 44_100);
+    assert_eq!(audio.channels, 2);
+    assert!(stream.codec.extra_data.starts_with(b"\x01vorbis"));
+    assert!(stream.codec.extra_data.ends_with(&[0x01, 0x02, 0x03]));
+
+    let p1 = demux.next_packet().expect("audio pkt 1");
+    assert_eq!(p1.pts, Some(1024));
+    assert_eq!(p1.data, vec![0xAA, 0xBB]);
+}

@@ -38,6 +38,10 @@ pub enum CodecId {
     Flac,
     /// MPEG-1/2 Audio Layer III.
     Mp3,
+    /// Xiph Vorbis audio codec.
+    Vorbis,
+    /// Apple Lossless Audio Codec.
+    Alac,
     /// Uncompressed linear or floating-point PCM.
     Pcm,
     /// Unrecognized or custom codec identifier.
@@ -49,7 +53,13 @@ impl CodecId {
     pub const fn media_type(&self) -> MediaType {
         match self {
             Self::H264 | Self::H265 | Self::Av1 | Self::Vp9 => MediaType::Video,
-            Self::Aac | Self::Opus | Self::Flac | Self::Mp3 | Self::Pcm => MediaType::Audio,
+            Self::Aac
+            | Self::Opus
+            | Self::Flac
+            | Self::Mp3
+            | Self::Vorbis
+            | Self::Alac
+            | Self::Pcm => MediaType::Audio,
             Self::Unknown(_) => MediaType::Unknown,
         }
     }
@@ -65,6 +75,8 @@ impl CodecId {
             Self::Opus => "opus",
             Self::Flac => "flac",
             Self::Mp3 => "mp3",
+            Self::Vorbis => "vorbis",
+            Self::Alac => "alac",
             Self::Pcm => "pcm",
             Self::Unknown(name) => name.as_str(),
         }

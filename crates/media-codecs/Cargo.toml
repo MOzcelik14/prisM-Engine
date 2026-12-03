@@ -14,6 +14,8 @@ media-core = { path = "../media-core" }
 media-io = { path = "../media-io" }
 media-video = { path = "../media-video" }
 symphonia-bundle-mp3 = { version = "0.5.5", default-features = false, features = ["mp3"] }
+symphonia-codec-alac = { version = "0.5.5", default-features = false }
+symphonia-codec-vorbis = { version = "0.5.5", default-features = false }
 symphonia-core = { version = "0.5.5", default-features = false }
 
 [lints]

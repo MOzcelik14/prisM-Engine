@@ -306,6 +306,8 @@ pub(crate) fn map_codec_parameters(track: &ParsedMkvTrack) -> CodecParameters {
         s if s == "A_AAC" || s.starts_with("A_AAC/") => CodecId::Aac,
         "A_OPUS" => CodecId::Opus,
         "A_FLAC" => CodecId::Flac,
+        "A_VORBIS" => CodecId::Vorbis,
+        "A_ALAC" => CodecId::Alac,
         "A_MPEG/L3" => CodecId::Mp3,
         "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => CodecId::Pcm,
         other => CodecId::Unknown(other.to_owned()),

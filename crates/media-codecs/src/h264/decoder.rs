@@ -87,6 +87,30 @@ pub fn register_builtin_decoders(registry: &mut CodecRegistry) {
         },
         Box::new(|params| Ok(Box::new(crate::mp3::Mp3Decoder::new(params)?))),
     );
+    registry.register_decoder(
+        CodecDescriptor {
+            codec_id: CodecId::Vorbis,
+            implementation_name: "prism-symphonia-vorbis",
+            capabilities: CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(crate::vorbis_alac::VorbisDecoder::new(params)?))),
+    );
+    registry.register_decoder(
+        CodecDescriptor {
+            codec_id: CodecId::Alac,
+            implementation_name: "prism-symphonia-alac",
+            capabilities: CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(crate::vorbis_alac::AlacDecoder::new(params)?))),
+    );
 }
 
 /// Native Rust H.264/AVC 8-bit 4:2:0 decoder.

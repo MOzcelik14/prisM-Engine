@@ -13,6 +13,7 @@ pub mod h264;
 pub mod mp3;
 pub mod pcm;
 pub mod registry;
+pub mod vorbis_alac;
 
 pub use aac::{AacDecoder, AacEncoder, AacEncoderConfig};
 pub use decoder::{DecodedFrame, Decoder};
@@ -24,6 +25,7 @@ pub use pcm::{PcmDecoder, PcmEncoder};
 pub use registry::{
     CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory, EncoderFactory,
 };
+pub use vorbis_alac::{AlacDecoder, VorbisDecoder};
 
 /// Registers built-in native encoders (`prism-h264-enc`, `prism-aac-enc`, `prism-pcm-enc`) into `registry`.
 pub fn register_builtin_encoders(registry: &mut CodecRegistry) {

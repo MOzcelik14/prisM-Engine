@@ -2,15 +2,13 @@
 
 use std::collections::VecDeque;
 
-use media_audio::{AudioFrame, ChannelLayout, SampleFormat, SampleLayout};
-use media_core::{CodecId, CodecParameters, FrameInfo, MediaError, Packet, PacketFlags, Result};
+use media_audio::AudioFrame;
+use media_core::{CodecId, CodecParameters, MediaError, Packet, Result};
 use symphonia_bundle_mp3::MpaDecoder as SymphoniaMp3Decoder;
-use symphonia_core::audio::SampleBuffer;
 use symphonia_core::codecs::{
     CODEC_TYPE_MP3, CodecParameters as SymphoniaCodecParams, Decoder as SymphoniaDecoder,
     DecoderOptions,
 };
-use symphonia_core::formats::Packet as SymphoniaPacket;
 
 use crate::decoder::{DecodedFrame, Decoder};
 
@@ -60,12 +58,7 @@ impl Decoder for Mp3Decoder {
             return Ok(());
         }
 
-        let sym_pkt = SymphoniaPacket::new_from_slice(
-            0,
-            u64::try_from(packet.pts.unwrap_or(0).max(0)).unwrap_or(0),
-            u64::try_from(packet.duration.unwrap_or(0).max(0)).unwrap_or(0),
-            &packet.data,
-        );
+        let sym_pkt = crate::vorbis_alac::to_symphonia_packet(packet);
 
         let decoded = match self.inner.decode(&sym_pkt) {
             Ok(buf) => buf,
@@ -73,49 +66,9 @@ impl Decoder for Mp3Decoder {
             Err(err) => return Err(MediaError::InvalidData(format!("MP3 decode error: {err}"))),
         };
 
-        let spec = *decoded.spec();
-        let num_frames = decoded.frames();
-        let ch_count = u16::try_from(spec.channels.count()).unwrap_or(2);
-        if num_frames == 0 || spec.rate == 0 || ch_count == 0 {
-            return Ok(());
+        if let Some(af) = crate::vorbis_alac::symphonia_audio_buffer_to_frame(decoded, packet)? {
+            self.pending.push_back(af);
         }
-
-        let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        sample_buf.copy_interleaved_ref(decoded);
-
-        let layout = match ch_count {
-            1 => ChannelLayout::Mono,
-            2 => ChannelLayout::Stereo,
-            6 => ChannelLayout::Surround51,
-            n => ChannelLayout::Custom(n),
-        };
-
-        let pkt_info = FrameInfo {
-            pts: packet.pts,
-            dts: packet.dts,
-            duration: packet.duration,
-            time_base: packet.time_base,
-            is_keyframe: packet.flags.contains(PacketFlags::KEYFRAME),
-        };
-
-        let mut af = AudioFrame::allocate(
-            spec.rate,
-            layout,
-            SampleFormat::F32,
-            SampleLayout::Interleaved,
-            num_frames,
-            pkt_info,
-        )?;
-
-        let samples = sample_buf.samples();
-        let dst = &mut af.buffer.planes_mut()[0];
-        let needed_samples = num_frames * usize::from(ch_count);
-        for (i, &s) in samples.iter().take(needed_samples).enumerate() {
-            let off = i * 4;
-            dst[off..off + 4].copy_from_slice(&s.to_le_bytes());
-        }
-
-        self.pending.push_back(af);
         Ok(())
     }
 
