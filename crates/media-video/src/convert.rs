@@ -163,8 +163,19 @@ fn convert_rows(
         let v_row = &v_data[c_row * v_stride..];
         let dst_row = &mut dst_data[local_row * dst_stride..local_row * dst_stride + width * 4];
 
+        let mut start_pair = 0_usize;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && pairs >= 4 {
+            // SAFETY: AVX2 availability verified via `is_x86_feature_detected!("avx2")`.
+            #[allow(unsafe_code)]
+            {
+                start_pair =
+                    unsafe { convert_row_avx2(y_row, u_row, v_row, dst_row, pairs, coeffs) };
+            }
+        }
+
         // Process 2 luma pixels per shared chroma sample to halve chroma loads and matrix multiplies.
-        for pair in 0..pairs {
+        for pair in start_pair..pairs {
             let cb = i32::from(u_row[pair]) - 128;
             let cr = i32::from(v_row[pair]) - 128;
             let r_chroma = coeffs.cr_to_r * cr + 512;
@@ -200,6 +211,104 @@ fn convert_rows(
             dst_row[px + 3] = 255;
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_wrap,
+    clippy::cast_ptr_alignment,
+    clippy::similar_names
+)]
+unsafe fn convert_row_avx2(
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    dst_row: &mut [u8],
+    pairs: usize,
+    coeffs: ColorCoeffs,
+) -> usize {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_cvtepu8_epi32, _mm_cvtsi32_si128, _mm_loadl_epi64,
+        _mm_mullo_epi32, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi32, _mm_setzero_si128,
+        _mm_storeu_si128, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpacklo_epi8,
+        _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm256_add_epi32, _mm256_castsi256_si128,
+        _mm256_cvtepu8_epi32, _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_permute4x64_epi64,
+        _mm256_set_m128i, _mm256_set1_epi32, _mm256_srai_epi32, _mm256_sub_epi32,
+    };
+
+    let v_128 = _mm_set1_epi32(128);
+    let v_512 = _mm_set1_epi32(512);
+    let v_cr_r = _mm_set1_epi32(coeffs.cr_to_r);
+    let v_cb_g = _mm_set1_epi32(coeffs.cb_to_g);
+    let v_cr_g = _mm_set1_epi32(coeffs.cr_to_g);
+    let v_cb_b = _mm_set1_epi32(coeffs.cb_to_b);
+
+    let v_y_off = _mm256_set1_epi32(coeffs.y_offset);
+    let v_y_scale = _mm256_set1_epi32(coeffs.y_scale);
+    let v_alpha = _mm_set1_epi8(-1_i8); // 0xFF
+
+    let mut pair = 0_usize;
+    while pair + 4 <= pairs {
+        let u4 = unsafe { std::ptr::read_unaligned(u_row.as_ptr().add(pair).cast::<i32>()) };
+        let v4 = unsafe { std::ptr::read_unaligned(v_row.as_ptr().add(pair).cast::<i32>()) };
+        let cb = _mm_sub_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(u4)), v_128);
+        let cr = _mm_sub_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(v4)), v_128);
+
+        let r_ch = _mm_add_epi32(_mm_mullo_epi32(v_cr_r, cr), v_512);
+        let g_ch = _mm_add_epi32(
+            _mm_add_epi32(_mm_mullo_epi32(v_cb_g, cb), _mm_mullo_epi32(v_cr_g, cr)),
+            v_512,
+        );
+        let b_ch = _mm_add_epi32(_mm_mullo_epi32(v_cb_b, cb), v_512);
+
+        // Duplicate each chroma lane: [c0, c0, c1, c1, c2, c2, c3, c3]
+        let r_ch_lo = _mm_unpacklo_epi32(r_ch, r_ch);
+        let r_ch_hi = _mm_unpackhi_epi32(r_ch, r_ch);
+        let r_ch_8 = _mm256_set_m128i(r_ch_hi, r_ch_lo);
+
+        let g_ch_lo = _mm_unpacklo_epi32(g_ch, g_ch);
+        let g_ch_hi = _mm_unpackhi_epi32(g_ch, g_ch);
+        let g_ch_8 = _mm256_set_m128i(g_ch_hi, g_ch_lo);
+
+        let b_ch_lo = _mm_unpacklo_epi32(b_ch, b_ch);
+        let b_ch_hi = _mm_unpackhi_epi32(b_ch, b_ch);
+        let b_ch_8 = _mm256_set_m128i(b_ch_hi, b_ch_lo);
+
+        let y8 = unsafe { _mm_loadl_epi64(y_row.as_ptr().add(pair * 2).cast::<__m128i>()) };
+        let cy = _mm256_mullo_epi32(
+            _mm256_sub_epi32(_mm256_cvtepu8_epi32(y8), v_y_off),
+            v_y_scale,
+        );
+
+        let r32 = _mm256_srai_epi32::<10>(_mm256_add_epi32(cy, r_ch_8));
+        let g32 = _mm256_srai_epi32::<10>(_mm256_add_epi32(cy, g_ch_8));
+        let b32 = _mm256_srai_epi32::<10>(_mm256_add_epi32(cy, b_ch_8));
+
+        // Pack 8 i32 -> 8 u8 in low 64 bits of __m128i
+        let r16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(r32, r32));
+        let g16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(g32, g32));
+        let b16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(b32, b32));
+
+        let r8 = _mm_packus_epi16(_mm256_castsi256_si128(r16), _mm_setzero_si128());
+        let g8 = _mm_packus_epi16(_mm256_castsi256_si128(g16), _mm_setzero_si128());
+        let b8 = _mm_packus_epi16(_mm256_castsi256_si128(b16), _mm_setzero_si128());
+
+        let rg = _mm_unpacklo_epi8(r8, g8);
+        let ba = _mm_unpacklo_epi8(b8, v_alpha);
+        let rgba_lo = _mm_unpacklo_epi16(rg, ba);
+        let rgba_hi = _mm_unpackhi_epi16(rg, ba);
+
+        unsafe {
+            let dst_ptr = dst_row.as_mut_ptr().add(pair * 8);
+            _mm_storeu_si128(dst_ptr.cast::<__m128i>(), rgba_lo);
+            _mm_storeu_si128(dst_ptr.add(16).cast::<__m128i>(), rgba_hi);
+        }
+
+        pair += 4;
+    }
+    pair
 }
 
 #[derive(Clone, Copy)]
