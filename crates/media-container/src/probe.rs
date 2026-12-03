@@ -6,6 +6,7 @@ use media_io::MediaSource;
 use crate::demuxer::Demuxer;
 use crate::flac::FlacDemuxer;
 use crate::mkv::MkvDemuxer;
+use crate::mp3::{Mp3Demuxer, parse_mp3_frame_header};
 use crate::mp4::Mp4Demuxer;
 use crate::ogg::OggDemuxer;
 use crate::wav::WavDemuxer;
@@ -119,7 +120,27 @@ pub fn probe_ogg(header: &[u8]) -> ProbeResult {
     }
 }
 
-/// Probes a header byte slice across all built-in container formats (MP4/MOV, MKV/`WebM`, WAV, FLAC, Ogg).
+/// Probes a header byte slice for MP3 (`ID3` tag or MPEG Layer III frame sync).
+pub fn probe_mp3(header: &[u8]) -> ProbeResult {
+    if header.len() >= 3 && &header[0..3] == b"ID3" {
+        return ProbeResult {
+            format_name: "mp3",
+            confidence: ProbeConfidence::High,
+        };
+    }
+    if header.len() >= 4 && parse_mp3_frame_header(&header[0..4]).is_some() {
+        return ProbeResult {
+            format_name: "mp3",
+            confidence: ProbeConfidence::Low,
+        };
+    }
+    ProbeResult {
+        format_name: "mp3",
+        confidence: ProbeConfidence::None,
+    }
+}
+
+/// Probes a header byte slice across all built-in container formats (MP4/MOV, MKV/`WebM`, WAV, FLAC, Ogg, MP3).
 pub fn probe_container(header: &[u8]) -> ProbeResult {
     let candidates = [
         probe_mp4(header),
@@ -127,6 +148,7 @@ pub fn probe_container(header: &[u8]) -> ProbeResult {
         probe_wav(header),
         probe_flac(header),
         probe_ogg(header),
+        probe_mp3(header),
     ];
     candidates
         .into_iter()
@@ -171,6 +193,7 @@ pub fn open_demuxer<S: MediaSource + 'static>(mut source: S) -> Result<Box<dyn D
         "wav" => Ok(Box::new(WavDemuxer::open(source)?)),
         "flac" => Ok(Box::new(FlacDemuxer::open(source)?)),
         "ogg" => Ok(Box::new(OggDemuxer::open(source)?)),
+        "mp3" => Ok(Box::new(Mp3Demuxer::open(source)?)),
         other => Err(MediaError::UnsupportedFormat(format!(
             "unsupported container format: {other}"
         ))),
