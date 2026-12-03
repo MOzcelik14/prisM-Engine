@@ -63,6 +63,18 @@ pub fn register_builtin_decoders(registry: &mut CodecRegistry) {
         },
         Box::new(|params| Ok(Box::new(crate::pcm::PcmDecoder::new(params)?))),
     );
+    registry.register_decoder(
+        CodecDescriptor {
+            codec_id: CodecId::Flac,
+            implementation_name: "prism-flac",
+            capabilities: CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(crate::flac::FlacDecoder::new(params)?))),
+    );
 }
 
 /// Native Rust H.264/AVC 8-bit 4:2:0 decoder.
