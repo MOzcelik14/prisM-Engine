@@ -7,6 +7,7 @@ use crate::demuxer::Demuxer;
 use crate::flac::FlacDemuxer;
 use crate::mkv::MkvDemuxer;
 use crate::mp4::Mp4Demuxer;
+use crate::ogg::OggDemuxer;
 use crate::wav::WavDemuxer;
 
 /// Confidence level of a container format probe against header bytes.
@@ -104,13 +105,28 @@ pub fn probe_flac(header: &[u8]) -> ProbeResult {
     }
 }
 
-/// Probes a header byte slice across all built-in container formats (MP4/MOV, MKV/`WebM`, WAV, FLAC).
+/// Probes a header byte slice for Ogg (`OggS`) container signatures.
+pub fn probe_ogg(header: &[u8]) -> ProbeResult {
+    if header.len() >= 4 && &header[0..4] == b"OggS" {
+        return ProbeResult {
+            format_name: "ogg",
+            confidence: ProbeConfidence::High,
+        };
+    }
+    ProbeResult {
+        format_name: "ogg",
+        confidence: ProbeConfidence::None,
+    }
+}
+
+/// Probes a header byte slice across all built-in container formats (MP4/MOV, MKV/`WebM`, WAV, FLAC, Ogg).
 pub fn probe_container(header: &[u8]) -> ProbeResult {
     let candidates = [
         probe_mp4(header),
         probe_mkv(header),
         probe_wav(header),
         probe_flac(header),
+        probe_ogg(header),
     ];
     candidates
         .into_iter()
@@ -154,6 +170,7 @@ pub fn open_demuxer<S: MediaSource + 'static>(mut source: S) -> Result<Box<dyn D
         "matroska" | "webm" => Ok(Box::new(MkvDemuxer::open(source)?)),
         "wav" => Ok(Box::new(WavDemuxer::open(source)?)),
         "flac" => Ok(Box::new(FlacDemuxer::open(source)?)),
+        "ogg" => Ok(Box::new(OggDemuxer::open(source)?)),
         other => Err(MediaError::UnsupportedFormat(format!(
             "unsupported container format: {other}"
         ))),

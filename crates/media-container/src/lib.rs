@@ -8,6 +8,7 @@ pub mod flac;
 pub mod mkv;
 pub mod mp4;
 pub mod muxer;
+pub mod ogg;
 pub mod probe;
 pub mod wav;
 
@@ -16,8 +17,9 @@ pub use flac::FlacDemuxer;
 pub use mkv::MkvDemuxer;
 pub use mp4::{Mp4Demuxer, Mp4Muxer};
 pub use muxer::Muxer;
+pub use ogg::OggDemuxer;
 pub use probe::{
     ProbeConfidence, ProbeResult, open_demuxer, probe_container, probe_flac, probe_mkv, probe_mp4,
-    probe_wav,
+    probe_ogg, probe_wav,
 };
 pub use wav::WavDemuxer;
