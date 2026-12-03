@@ -62,8 +62,9 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Decodes a single regular context-modeled bin (`DecodeDecision`, §9.3.3.2.1).
+    #[inline]
     pub fn decode_decision(&mut self, ctx: &mut ContextModel) -> Result<u8> {
-        let state = usize::from(ctx.state.min(63));
+        let state = usize::from(ctx.state & 63);
         let q_cod_i_range_idx = usize::from((self.cod_i_range >> 6) & 3);
         let cod_i_range_lps = u16::from(RANGE_TAB_LPS[state][q_cod_i_range_idx]);
         self.cod_i_range -= cod_i_range_lps;
@@ -91,6 +92,7 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Decodes an equiprobable bypass bin (`DecodeBypass`, §9.3.3.2.3).
+    #[inline]
     pub fn decode_bypass(&mut self) -> Result<u8> {
         let bit = self.read_one_bit()?;
         self.cod_i_offset = (self.cod_i_offset << 1) | u16::from(bit);
@@ -103,6 +105,7 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Decodes the `end_of_slice_flag` / `I_PCM` terminating bin (`DecodeTerminate`, §9.3.3.2.4).
+    #[inline]
     pub fn decode_terminate(&mut self) -> Result<u8> {
         self.cod_i_range -= 2;
         if self.cod_i_offset >= self.cod_i_range {
@@ -158,7 +161,27 @@ impl<'a> CabacDecoder<'a> {
         Ok(pcm_bytes)
     }
 
+    #[inline]
     fn renormalize(&mut self) -> Result<()> {
+        if self.cod_i_range < 256 {
+            let shift = u8::try_from(self.cod_i_range.leading_zeros())
+                .unwrap_or(16)
+                .saturating_sub(7);
+            if self.bits_left >= shift {
+                self.cod_i_range <<= shift;
+                self.bits_left -= shift;
+                let mask = (1_u16 << shift) - 1;
+                self.cod_i_offset =
+                    (self.cod_i_offset << shift) | ((self.bit_buf >> self.bits_left) & mask);
+            } else {
+                self.renormalize_slow()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn renormalize_slow(&mut self) -> Result<()> {
         while self.cod_i_range < 256 {
             self.cod_i_range <<= 1;
             let bit = self.read_one_bit()?;
@@ -167,17 +190,24 @@ impl<'a> CabacDecoder<'a> {
         Ok(())
     }
 
+    #[inline]
     fn read_one_bit(&mut self) -> Result<u8> {
         if self.bits_left == 0 {
-            if self.byte_pos >= self.data.len() {
-                return Err(MediaError::UnexpectedEof);
-            }
-            self.bit_buf = u16::from(self.data[self.byte_pos]);
-            self.byte_pos += 1;
-            self.bits_left = 8;
+            self.refill_byte()?;
         }
         self.bits_left -= 1;
         Ok(((self.bit_buf >> self.bits_left) & 1) as u8)
+    }
+
+    #[cold]
+    fn refill_byte(&mut self) -> Result<()> {
+        if self.byte_pos >= self.data.len() {
+            return Err(MediaError::UnexpectedEof);
+        }
+        self.bit_buf = u16::from(self.data[self.byte_pos]);
+        self.byte_pos += 1;
+        self.bits_left = 8;
+        Ok(())
     }
 }
 
