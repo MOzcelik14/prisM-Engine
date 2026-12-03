@@ -2700,11 +2700,11 @@ fn decode_residual_block(
     const ABS_OFFSETS: [usize; 5] = [227, 237, 247, 257, 266];
     const MAX_COEFFS: [usize; 5] = [16, 15, 16, 4, 15];
 
-    coeffs.fill(0);
     let cat_idx = cat as usize;
     if cabac.decode_decision(&mut st.ctxs[85 + 4 * cat_idx + cbf_inc])? == 0 {
         return Ok(false);
     }
+    coeffs.fill(0);
 
     let max_coeff = MAX_COEFFS[cat_idx];
     let sig_base = SIG_OFFSETS[cat_idx];

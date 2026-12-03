@@ -128,44 +128,58 @@ fn filter_luma_vertical_edge(
         return;
     }
 
-    for r in 0..16 {
-        let row = (y0 + r) * stride;
-        let p1 = i32::from(data[row + edge_x - 2]);
-        let p0 = i32::from(data[row + edge_x - 1]);
-        let q0 = i32::from(data[row + edge_x]);
-        let q1 = i32::from(data[row + edge_x + 1]);
+    if bs == 4 {
+        let small_alpha = (alpha >> 2) + 2;
+        for r in 0..16 {
+            let base = (y0 + r) * stride + edge_x - 3;
+            let px = &mut data[base..base + 6];
+            let p2 = i32::from(px[0]);
+            let p1 = i32::from(px[1]);
+            let p0 = i32::from(px[2]);
+            let q0 = i32::from(px[3]);
+            let q1 = i32::from(px[4]);
+            let q2 = i32::from(px[5]);
 
-        if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
-            continue;
-        }
+            if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+                continue;
+            }
 
-        if bs == 4 {
-            let p2 = i32::from(data[row + edge_x - 3]);
-            let q2 = i32::from(data[row + edge_x + 2]);
             let ap = (p2 - p0).abs() < beta;
             let aq = (q2 - q0).abs() < beta;
-            let small_gap = (p0 - q0).abs() < ((alpha >> 2) + 2);
+            let small_gap = (p0 - q0).abs() < small_alpha;
 
             if ap && small_gap {
-                data[row + edge_x - 1] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-                data[row + edge_x - 2] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
+                px[2] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
+                px[1] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
             } else {
-                data[row + edge_x - 1] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+                px[2] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
             }
 
             if aq && small_gap {
-                data[row + edge_x] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
-                data[row + edge_x + 1] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
+                px[3] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
+                px[4] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
             } else {
-                data[row + edge_x] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+                px[3] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
             }
-        } else {
-            let tc0 = TC0_TAB[qp][usize::from(bs - 1)];
+        }
+    } else {
+        let tc = TC0_TAB[qp][usize::from(bs - 1)] + 1;
+        for r in 0..16 {
+            let base = (y0 + r) * stride + edge_x - 2;
+            let px = &mut data[base..base + 4];
+            let p1 = i32::from(px[0]);
+            let p0 = i32::from(px[1]);
+            let q0 = i32::from(px[2]);
+            let q1 = i32::from(px[3]);
+
+            if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+                continue;
+            }
+
             let delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3;
-            let tc = tc0 + 1;
             let clamped = delta.clamp(-tc, tc);
-            data[row + edge_x - 1] = (p0 + clamped).clamp(0, 255) as u8;
-            data[row + edge_x] = (q0 - clamped).clamp(0, 255) as u8;
+            px[1] = (p0 + clamped).clamp(0, 255) as u8;
+            px[2] = (q0 - clamped).clamp(0, 255) as u8;
         }
     }
 }
@@ -184,23 +198,24 @@ fn filter_luma_horizontal_edge(
         return;
     }
 
-    for c in 0..16 {
-        let col = x0 + c;
-        let p1 = i32::from(data[(edge_y - 2) * stride + col]);
-        let p0 = i32::from(data[(edge_y - 1) * stride + col]);
-        let q0 = i32::from(data[edge_y * stride + col]);
-        let q1 = i32::from(data[(edge_y + 1) * stride + col]);
+    if bs == 4 {
+        let small_alpha = (alpha >> 2) + 2;
+        for c in 0..16 {
+            let col = x0 + c;
+            let p1 = i32::from(data[(edge_y - 2) * stride + col]);
+            let p0 = i32::from(data[(edge_y - 1) * stride + col]);
+            let q0 = i32::from(data[edge_y * stride + col]);
+            let q1 = i32::from(data[(edge_y + 1) * stride + col]);
 
-        if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
-            continue;
-        }
+            if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+                continue;
+            }
 
-        if bs == 4 {
             let p2 = i32::from(data[(edge_y - 3) * stride + col]);
             let q2 = i32::from(data[(edge_y + 2) * stride + col]);
             let ap = (p2 - p0).abs() < beta;
             let aq = (q2 - q0).abs() < beta;
-            let small_gap = (p0 - q0).abs() < ((alpha >> 2) + 2);
+            let small_gap = (p0 - q0).abs() < small_alpha;
 
             if ap && small_gap {
                 data[(edge_y - 1) * stride + col] =
@@ -216,13 +231,27 @@ fn filter_luma_horizontal_edge(
             } else {
                 data[edge_y * stride + col] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
             }
-        } else {
-            let tc0 = TC0_TAB[qp][usize::from(bs - 1)];
+        }
+    } else {
+        let tc = TC0_TAB[qp][usize::from(bs - 1)] + 1;
+        let row_m2 = (edge_y - 2) * stride + x0;
+        let row_m1 = (edge_y - 1) * stride + x0;
+        let row_0 = edge_y * stride + x0;
+        let row_next = (edge_y + 1) * stride + x0;
+        for c in 0..16 {
+            let p1 = i32::from(data[row_m2 + c]);
+            let p0 = i32::from(data[row_m1 + c]);
+            let q0 = i32::from(data[row_0 + c]);
+            let q1 = i32::from(data[row_next + c]);
+
+            if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+                continue;
+            }
+
             let delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3;
-            let tc = tc0 + 1;
             let clamped = delta.clamp(-tc, tc);
-            data[(edge_y - 1) * stride + col] = (p0 + clamped).clamp(0, 255) as u8;
-            data[edge_y * stride + col] = (q0 - clamped).clamp(0, 255) as u8;
+            data[row_m1 + c] = (p0 + clamped).clamp(0, 255) as u8;
+            data[row_0 + c] = (q0 - clamped).clamp(0, 255) as u8;
         }
     }
 }
