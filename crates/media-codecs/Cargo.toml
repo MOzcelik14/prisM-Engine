@@ -13,6 +13,8 @@ media-audio = { path = "../media-audio" }
 media-core = { path = "../media-core" }
 media-io = { path = "../media-io" }
 media-video = { path = "../media-video" }
+symphonia-bundle-mp3 = { version = "0.5.5", default-features = false, features = ["mp3"] }
+symphonia-core = { version = "0.5.5", default-features = false }
 
 [lints]
 workspace = true

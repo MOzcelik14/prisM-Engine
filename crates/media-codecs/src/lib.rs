@@ -10,6 +10,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod flac;
 pub mod h264;
+pub mod mp3;
 pub mod pcm;
 pub mod registry;
 
@@ -18,6 +19,7 @@ pub use decoder::{DecodedFrame, Decoder};
 pub use encoder::Encoder;
 pub use flac::FlacDecoder;
 pub use h264::{H264Encoder, H264EncoderConfig, register_builtin_decoders};
+pub use mp3::Mp3Decoder;
 pub use pcm::{PcmDecoder, PcmEncoder};
 pub use registry::{
     CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory, EncoderFactory,

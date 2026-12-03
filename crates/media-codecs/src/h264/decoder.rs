@@ -75,6 +75,18 @@ pub fn register_builtin_decoders(registry: &mut CodecRegistry) {
         },
         Box::new(|params| Ok(Box::new(crate::flac::FlacDecoder::new(params)?))),
     );
+    registry.register_decoder(
+        CodecDescriptor {
+            codec_id: CodecId::Mp3,
+            implementation_name: "prism-symphonia-mp3",
+            capabilities: CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(crate::mp3::Mp3Decoder::new(params)?))),
+    );
 }
 
 /// Native Rust H.264/AVC 8-bit 4:2:0 decoder.
