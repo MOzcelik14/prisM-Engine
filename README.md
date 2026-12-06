@@ -19,7 +19,7 @@
 
 ---
 
-**prisM. Engine** is an independent, production-oriented multimedia foundation written in Rust (Edition 2024). It is designed for video/media editing, playback, and conversion applications—primarily [**triM**](https://github.com/MOzcelik14/triM) (non-linear video editor) and **beaM**—without spawning external `ffmpeg`, `ffprobe`, or `ffplay` processes. (Dedicated DAW/audio-production suites such as **steM** maintain their own real-time audio/DSP engines.)
+**prisM. Engine** is an independent, production-oriented multimedia foundation written in Rust (Edition 2024). It is designed specifically for video editing, playback, and media conversion applications—primarily [**triM**](https://github.com/MOzcelik14/triM) (non-linear video editor)—without spawning external `ffmpeg`, `ffprobe`, or `ffplay` processes. (Dedicated DAW/audio-production suites such as **steM** and photo/image editors such as **beaM** maintain their own specialized engines.)
 
 ## Key Capabilities
 
@@ -66,7 +66,7 @@
 ## Architecture
 
 ```text
-Application (triM / beaM / ...)
+Application (triM / video tools / ...)
     │
     ▼
 media-engine      High-level MediaSession, ExportSession, PlaybackController, Remuxer, CancellationToken

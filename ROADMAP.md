@@ -72,7 +72,7 @@ Before enabling `prisM. Engine` behind `triM.`'s backend trait (strangler patter
 **Exit Criteria:** Measurable throughput and memory-churn improvements over Phase 3/4 baselines tracked in CI/benchmarks.
 
 ## Phase 7 — Full Application Integration (In Progress)
-- [x] Initial `feat/prism-engine-integration` branches opened and verified for **triM.** (`trim-media` native probe + frame decode + continuous forward playback with FFmpeg fallback) and **beaM.** (`beam-media` pooled `Rgba8` scaler + `FrameUploadView` GPU handoff); **steM.** integration was intentionally dropped as **prisM. Engine** focuses on video/media editing and conversion apps like **triM.** rather than DAW engines
+- [x] Initial `feat/prism-engine-integration` branch opened and verified for **triM.** (`trim-media` native probe + frame decode + continuous forward playback with FFmpeg fallback); **prisM. Engine** focuses strictly on video/media editing and conversion apps like **triM.** (dedicated DAWs like **steM.** and photo editors like **beaM.** are out of scope)
 - [ ] Migrate remaining **triM.** H.264/AAC/MP4 paths off FFmpeg (`ThumbnailGenerator`, `WaveformGenerator`, `trim-export` via `ExportSession`, `proxy.rs`, and `PersistentSeekDecoder` ring-buffer)
 - [ ] Further H.264 decode stabilization/speedup (`CabacMbState` reuse, DPB frame pooling, SIMD `deblock`/`idct`) and hardware-accelerated backends via `CodecRegistry` (and `media-ffi` where justified) for non-H.264/4K streams
 

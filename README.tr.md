@@ -19,7 +19,7 @@
 
 ---
 
-**prisM. Engine**, Rust (Edition 2024) ile geliştirilmiş bağımsız ve modüler bir multimedya altyapısıdır. Harici `ffmpeg`, `ffprobe` veya `ffplay` alt süreçleri başlatmadan başta [**triM**](https://github.com/MOzcelik14/triM) (video düzenleyici) ve **beaM** olmak üzere video/medya düzenleme, oynatma ve dönüştürme uygulamalarına güç verir. (**steM** gibi özel DAW/ses üretim uygulamaları kendi gerçek zamanlı ses ve DSP motorlarını kullanır.)
+**prisM. Engine**, Rust (Edition 2024) ile geliştirilmiş bağımsız ve modüler bir multimedya altyapısıdır. Harici `ffmpeg`, `ffprobe` veya `ffplay` alt süreçleri başlatmadan başta [**triM**](https://github.com/MOzcelik14/triM) (doğrusal olmayan video düzenleyici) olmak üzere video kurgu, oynatma ve medya dönüştürme uygulamalarına güç verir. (**steM** gibi özel DAW/ses üretim uygulamaları ve **beaM** gibi fotoğraf düzenleyiciler kendi uzmanlaşmış motorlarını kullanır.)
 
 ## Temel Yetenekler
 
@@ -66,7 +66,7 @@
 ## Mimari
 
 ```text
-Uygulama (triM / beaM / ...)
+Uygulama (triM / video araçları / ...)
     │
     ▼
 media-engine      Üst düzey MediaSession, ExportSession, PlaybackController, Remuxer, CancellationToken
