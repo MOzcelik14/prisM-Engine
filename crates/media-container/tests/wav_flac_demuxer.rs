@@ -71,3 +71,58 @@ fn wav_demuxer_probes_reads_and_seeks() {
     )))
     .unwrap();
 }
+
+#[test]
+fn wav_muxer_roundtrips_with_wav_demuxer() {
+    use std::io::Cursor;
+
+    use media_container::{Muxer, WavMuxer};
+    use media_core::{
+        AudioParameters, CodecParameters, MediaType, Metadata, Packet, Stream, StreamId, TimeBase,
+    };
+
+    let mut codec = CodecParameters::new(CodecId::Pcm);
+    codec.audio = Some(AudioParameters {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    codec.extra_data = vec![1]; // S16LE
+
+    let stream = Stream {
+        id: StreamId(1),
+        index: 0,
+        media_type: MediaType::Audio,
+        codec,
+        time_base: TimeBase::new(1, 48_000).unwrap(),
+        duration: None,
+        start_time: Some(0),
+        metadata: Metadata::default(),
+    };
+
+    let mut cursor = Cursor::new(Vec::new());
+    let mut muxer = WavMuxer::new(&mut cursor);
+    let sid = muxer.add_stream(&stream).expect("add stream");
+    muxer.write_header().expect("write header");
+
+    let mut pcm_bytes = Vec::new();
+    for i in 0..480_i16 {
+        pcm_bytes.extend_from_slice(&i.to_le_bytes());
+        pcm_bytes.extend_from_slice(&(-i).to_le_bytes());
+    }
+    let pkt = Packet::new(sid, pcm_bytes.clone(), stream.time_base);
+    muxer.write_packet(&pkt).expect("write packet");
+    muxer.finalize().expect("finalize");
+
+    let wav_bytes = cursor.into_inner();
+    assert_eq!(probe_container(&wav_bytes[..12]).format_name, "wav");
+
+    let mut demux = open_demuxer(MemorySource::from_vec(wav_bytes)).expect("open muxed wav");
+    let info = demux.media_info();
+    assert_eq!(info.streams[0].codec.codec_id, CodecId::Pcm);
+    let audio = info.streams[0].codec.audio.as_ref().unwrap();
+    assert_eq!(audio.sample_rate, 48_000);
+    assert_eq!(audio.channels, 2);
+
+    let out_pkt = demux.next_packet().expect("read muxed packet");
+    assert_eq!(out_pkt.data, pcm_bytes);
+}

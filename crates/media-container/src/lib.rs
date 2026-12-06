@@ -15,7 +15,7 @@ pub mod wav;
 
 pub use demuxer::{Demuxer, SeekMode};
 pub use flac::FlacDemuxer;
-pub use mkv::MkvDemuxer;
+pub use mkv::{MkvDemuxer, MkvMuxer};
 pub use mp3::Mp3Demuxer;
 pub use mp4::{Mp4Demuxer, Mp4Muxer};
 pub use muxer::Muxer;
@@ -24,4 +24,4 @@ pub use probe::{
     ProbeConfidence, ProbeResult, open_demuxer, probe_container, probe_flac, probe_mkv, probe_mp3,
     probe_mp4, probe_ogg, probe_wav,
 };
-pub use wav::WavDemuxer;
+pub use wav::{WavDemuxer, WavMuxer};

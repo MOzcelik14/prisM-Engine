@@ -6,17 +6,74 @@ use std::path::Path;
 
 use media_audio::AudioFrame;
 use media_codecs::{
-    AacEncoder, AacEncoderConfig, DecodedFrame, Encoder, H264Encoder, H264EncoderConfig,
+    AacEncoder, AacEncoderConfig, DecodedFrame, Encoder, H264Encoder, H264EncoderConfig, PcmEncoder,
 };
-use media_container::{Mp4Muxer, Muxer};
-use media_core::{MediaError, MediaType, Metadata, Result, Stream, StreamId, TimeBase};
+use media_container::{MkvMuxer, Mp4Muxer, Muxer, WavMuxer};
+use media_core::{
+    AudioParameters, CodecId, CodecParameters, MediaError, MediaType, Metadata, Packet, Result,
+    Stream, StreamId, TimeBase,
+};
 use media_video::VideoFrame;
 
 use crate::cancel::CancellationToken;
 
+/// Output container format for [`ExportSession`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExportContainer {
+    /// ISO BMFF (`.mp4`) container.
+    #[default]
+    Mp4,
+    /// Matroska (`.mkv`) container.
+    Mkv,
+}
+
+enum SessionMuxer<W> {
+    Mp4(Mp4Muxer<W>),
+    Mkv(MkvMuxer<W>),
+}
+
+impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
+    fn format_name(&self) -> &str {
+        match self {
+            Self::Mp4(m) => m.format_name(),
+            Self::Mkv(m) => m.format_name(),
+        }
+    }
+
+    fn add_stream(&mut self, stream: &Stream) -> Result<StreamId> {
+        match self {
+            Self::Mp4(m) => m.add_stream(stream),
+            Self::Mkv(m) => m.add_stream(stream),
+        }
+    }
+
+    fn write_header(&mut self) -> Result<()> {
+        match self {
+            Self::Mp4(m) => m.write_header(),
+            Self::Mkv(m) => m.write_header(),
+        }
+    }
+
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        match self {
+            Self::Mp4(m) => m.write_packet(packet),
+            Self::Mkv(m) => m.write_packet(packet),
+        }
+    }
+
+    fn finalize(&mut self) -> Result<()> {
+        match self {
+            Self::Mp4(m) => m.finalize(),
+            Self::Mkv(m) => m.finalize(),
+        }
+    }
+}
+
 /// Configuration for [`ExportSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportConfig {
+    /// Target container format (defaults to [`ExportContainer::Mp4`]).
+    pub container: ExportContainer,
     /// Video stream configuration.
     pub video: H264EncoderConfig,
     /// Video frame rate numerator (`fps_num / fps_den`).
@@ -33,6 +90,7 @@ impl ExportConfig {
     /// Creates a video+audio export configuration with default H.264 Baseline settings.
     pub fn new(width: u32, height: u32, fps_num: u32, fps_den: u32) -> Self {
         Self {
+            container: ExportContainer::Mp4,
             video: H264EncoderConfig::new(width, height),
             fps_num: fps_num.max(1),
             fps_den: fps_den.max(1),
@@ -54,7 +112,7 @@ pub struct ExportStats {
 /// High-level MP4 export pipeline encoding raw [`VideoFrame`] and [`AudioFrame`] streams
 /// into an ISO BMFF container using native `H264Encoder` and `AacEncoder`.
 pub struct ExportSession<W: Write + Seek + Send> {
-    muxer: Mp4Muxer<W>,
+    muxer: SessionMuxer<W>,
     video_encoder: H264Encoder,
     video_stream_id: StreamId,
     audio_encoder: Option<AacEncoder>,
@@ -91,7 +149,10 @@ impl<W: Write + Seek + Send> ExportSession<W> {
         let audio_encoder = config.audio.map(AacEncoder::new).transpose()?;
         let audio_stream_id = StreamId(2);
 
-        let mut muxer = Mp4Muxer::new(writer);
+        let mut muxer = match config.container {
+            ExportContainer::Mp4 => SessionMuxer::Mp4(Mp4Muxer::new(writer)),
+            ExportContainer::Mkv => SessionMuxer::Mkv(MkvMuxer::new(writer)),
+        };
         muxer.add_stream(&video_stream)?;
 
         if let Some(ref a_enc) = audio_encoder {
@@ -207,4 +268,95 @@ fn check_cancelled(cancel: Option<&CancellationToken>) -> Result<()> {
         return Err(MediaError::Cancelled);
     }
     Ok(())
+}
+
+/// High-level audio-only RIFF/WAVE (`.wav`) export session encoding [`AudioFrame`]s as PCM.
+pub struct WavExportSession<W: Write + Seek + Send> {
+    muxer: WavMuxer<W>,
+    encoder: PcmEncoder,
+    stream_id: StreamId,
+    packets: u64,
+}
+
+impl WavExportSession<BufWriter<File>> {
+    /// Opens a [`WavExportSession`] writing S16LE PCM WAV output to `path`.
+    pub fn create(path: impl AsRef<Path>, sample_rate: u32, channels: u16) -> Result<Self> {
+        let file = File::create(path)?;
+        Self::new(BufWriter::new(file), sample_rate, channels)
+    }
+}
+
+impl<W: Write + Seek + Send> WavExportSession<W> {
+    /// Creates a new [`WavExportSession`] writing S16LE PCM WAV output to `writer`.
+    pub fn new(writer: W, sample_rate: u32, channels: u16) -> Result<Self> {
+        let mut params = CodecParameters::new(CodecId::Pcm);
+        params.audio = Some(AudioParameters {
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+        });
+        params.extra_data = vec![1]; // S16LE
+        let encoder = PcmEncoder::new(&params)?;
+        let stream = Stream {
+            id: StreamId(1),
+            index: 0,
+            media_type: MediaType::Audio,
+            codec: params,
+            time_base: TimeBase::new(1, sample_rate.max(1))?,
+            duration: None,
+            start_time: Some(0),
+            metadata: Metadata::default(),
+        };
+        let mut muxer = WavMuxer::new(writer);
+        let stream_id = muxer.add_stream(&stream)?;
+        muxer.write_header()?;
+        Ok(Self {
+            muxer,
+            encoder,
+            stream_id,
+            packets: 0,
+        })
+    }
+
+    /// Encodes and writes an [`AudioFrame`] into the WAV stream.
+    pub fn push_audio(
+        &mut self,
+        frame: &AudioFrame,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
+        check_cancelled(cancel)?;
+        self.encoder
+            .send_frame(&DecodedFrame::Audio(frame.clone()))?;
+        loop {
+            check_cancelled(cancel)?;
+            match self.encoder.receive_packet() {
+                Ok(mut pkt) => {
+                    pkt.stream_id = self.stream_id;
+                    self.muxer.write_packet(&pkt)?;
+                    self.packets += 1;
+                }
+                Err(MediaError::NeedMoreData | MediaError::EndOfStream) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Flushes remaining audio and finalizes RIFF/WAVE headers, returning packet count.
+    pub fn finish(mut self, cancel: Option<&CancellationToken>) -> Result<u64> {
+        check_cancelled(cancel)?;
+        self.encoder.flush()?;
+        loop {
+            check_cancelled(cancel)?;
+            match self.encoder.receive_packet() {
+                Ok(mut pkt) => {
+                    pkt.stream_id = self.stream_id;
+                    self.muxer.write_packet(&pkt)?;
+                    self.packets += 1;
+                }
+                Err(MediaError::NeedMoreData | MediaError::EndOfStream) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        self.muxer.finalize()?;
+        Ok(self.packets)
+    }
 }

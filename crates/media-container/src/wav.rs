@@ -1,5 +1,6 @@
 //! RIFF/WAVE (`WAV`) container demuxer.
 
+use std::io::{Seek, SeekFrom, Write};
 use std::time::Duration;
 
 use media_core::{
@@ -9,6 +10,7 @@ use media_core::{
 use media_io::MediaSource;
 
 use crate::demuxer::{Demuxer, SeekMode};
+use crate::muxer::Muxer;
 
 const SAMPLES_PER_PACKET: usize = 4096;
 
@@ -256,4 +258,169 @@ fn read_exact_src<S: MediaSource>(source: &mut S, buf: &mut [u8]) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WavMuxerState {
+    Init,
+    Writing,
+    Finalized,
+}
+
+/// RIFF/WAVE (`.wav`) muxer for uncompressed PCM audio streams.
+pub struct WavMuxer<W> {
+    writer: W,
+    state: WavMuxerState,
+    stream_id: Option<StreamId>,
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    format_tag: u16,
+    data_bytes: u64,
+}
+
+impl<W: Write + Seek + Send> WavMuxer<W> {
+    /// Creates a new WAV muxer writing into `writer`.
+    pub const fn new(writer: W) -> Self {
+        Self {
+            writer,
+            state: WavMuxerState::Init,
+            stream_id: None,
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 16,
+            format_tag: 1,
+            data_bytes: 0,
+        }
+    }
+}
+
+impl<W: Write + Seek + Send> Muxer for WavMuxer<W> {
+    fn format_name(&self) -> &'static str {
+        "wav"
+    }
+
+    fn add_stream(&mut self, stream: &Stream) -> Result<StreamId> {
+        if self.state != WavMuxerState::Init {
+            return Err(MediaError::InvalidData(
+                "cannot add WAV stream after header was written".to_owned(),
+            ));
+        }
+        if self.stream_id.is_some() {
+            return Err(MediaError::UnsupportedFormat(
+                "WAV container supports only a single audio stream".to_owned(),
+            ));
+        }
+        if stream.media_type != MediaType::Audio || stream.codec.codec_id != CodecId::Pcm {
+            return Err(MediaError::UnsupportedCodec(stream.codec.codec_id.clone()));
+        }
+        let audio = stream.codec.audio.as_ref().ok_or_else(|| {
+            MediaError::InvalidData("WAV stream missing audio parameters".to_owned())
+        })?;
+        let fmt_tag = stream.codec.extra_data.first().copied().unwrap_or(1);
+        let (wav_tag, bits) = match fmt_tag {
+            0 => (1_u16, 8_u16),
+            2 => (1_u16, 32_u16),
+            3 => (3_u16, 32_u16),
+            4 => (1_u16, 24_u16),
+            _ => (1_u16, 16_u16),
+        };
+        self.sample_rate = audio.sample_rate.max(1);
+        self.channels = audio.channels.max(1);
+        self.format_tag = wav_tag;
+        self.bits_per_sample = bits;
+        let sid = StreamId(1);
+        self.stream_id = Some(sid);
+        Ok(sid)
+    }
+
+    fn write_header(&mut self) -> Result<()> {
+        if self.state != WavMuxerState::Init {
+            return Err(MediaError::InvalidData(
+                "WAV header already written".to_owned(),
+            ));
+        }
+        if self.stream_id.is_none() {
+            return Err(MediaError::InvalidData(
+                "cannot write WAV header without an audio stream".to_owned(),
+            ));
+        }
+
+        let block_align = self
+            .channels
+            .saturating_mul(self.bits_per_sample / 8)
+            .max(1);
+        let byte_rate = self.sample_rate.saturating_mul(u32::from(block_align));
+
+        let mut hdr = [0_u8; 44];
+        hdr[0..4].copy_from_slice(b"RIFF");
+        hdr[4..8].copy_from_slice(&0_u32.to_le_bytes()); // patched in finalize
+        hdr[8..12].copy_from_slice(b"WAVE");
+        hdr[12..16].copy_from_slice(b"fmt ");
+        hdr[16..20].copy_from_slice(&16_u32.to_le_bytes());
+        hdr[20..22].copy_from_slice(&self.format_tag.to_le_bytes());
+        hdr[22..24].copy_from_slice(&self.channels.to_le_bytes());
+        hdr[24..28].copy_from_slice(&self.sample_rate.to_le_bytes());
+        hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+        hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+        hdr[34..36].copy_from_slice(&self.bits_per_sample.to_le_bytes());
+        hdr[36..40].copy_from_slice(b"data");
+        hdr[40..44].copy_from_slice(&0_u32.to_le_bytes()); // patched in finalize
+
+        self.writer.write_all(&hdr)?;
+        self.state = WavMuxerState::Writing;
+        Ok(())
+    }
+
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        if self.state != WavMuxerState::Writing {
+            return Err(MediaError::InvalidData(
+                "WAV muxer is not in writing state".to_owned(),
+            ));
+        }
+        if Some(packet.stream_id) != self.stream_id {
+            return Err(MediaError::InvalidData(format!(
+                "unknown WAV stream id {}",
+                packet.stream_id.0
+            )));
+        }
+        if packet.data.is_empty() {
+            return Ok(());
+        }
+        self.writer.write_all(&packet.data)?;
+        self.data_bytes = self
+            .data_bytes
+            .saturating_add(u64::try_from(packet.data.len()).unwrap_or(0));
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<()> {
+        if self.state == WavMuxerState::Finalized {
+            return Ok(());
+        }
+        if self.state != WavMuxerState::Writing {
+            return Err(MediaError::InvalidData(
+                "cannot finalize WAV muxer before write_header".to_owned(),
+            ));
+        }
+
+        // RIFF chunks must be word-aligned (2-byte padded if odd length).
+        if self.data_bytes % 2 != 0 {
+            self.writer.write_all(&[0_u8])?;
+        }
+
+        let data_u32 = u32::try_from(self.data_bytes).map_err(|_| {
+            MediaError::InvalidData("WAV data chunk exceeds 4 GiB RIFF limit".to_owned())
+        })?;
+        let riff_size = data_u32.saturating_add(36);
+
+        self.writer.seek(SeekFrom::Start(4))?;
+        self.writer.write_all(&riff_size.to_le_bytes())?;
+        self.writer.seek(SeekFrom::Start(40))?;
+        self.writer.write_all(&data_u32.to_le_bytes())?;
+        self.writer.flush()?;
+
+        self.state = WavMuxerState::Finalized;
+        Ok(())
+    }
 }

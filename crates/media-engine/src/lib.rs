@@ -13,7 +13,10 @@ pub mod sync;
 
 pub use cancel::CancellationToken;
 pub use clock::{ClockSource, MediaClock, PlaybackState};
-pub use export::{ExportConfig, ExportSession, ExportStats};
-pub use remux::{RemuxStats, remux_path_to_mp4, remux_to_mp4};
+pub use export::{ExportConfig, ExportContainer, ExportSession, ExportStats, WavExportSession};
+pub use remux::{
+    RemuxStats, remux_path_to_mkv, remux_path_to_mp4, remux_path_to_wav, remux_to_mkv,
+    remux_to_mp4, remux_to_wav,
+};
 pub use session::MediaSession;
 pub use sync::{PlaybackController, SyncConfig, VideoStep};

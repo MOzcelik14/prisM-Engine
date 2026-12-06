@@ -269,3 +269,97 @@ fn mkv_demuxer_rejects_malformed_and_non_seekable_inputs() {
         Err(MediaError::UnsupportedFormat(_))
     ));
 }
+
+#[test]
+fn mkv_muxer_roundtrips_video_and_audio_with_mkv_demuxer() {
+    use media_container::{MkvMuxer, Muxer, probe_container};
+    use media_core::{
+        AudioParameters, CodecId, CodecParameters, MediaType, Metadata, Packet, PacketFlags,
+        Rational, Stream, StreamId, TimeBase, VideoParameters,
+    };
+
+    let ms_tb = TimeBase::new(1, 1_000).unwrap();
+    let mut v_codec = CodecParameters::new(CodecId::H264);
+    v_codec.extra_data = vec![0x01, 0x42, 0xE0, 0x1E];
+    v_codec.video = Some(VideoParameters {
+        width: 1280,
+        height: 720,
+        frame_rate: Some(Rational::new(30, 1).unwrap()),
+    });
+    let v_stream = Stream {
+        id: StreamId(1),
+        index: 0,
+        media_type: MediaType::Video,
+        codec: v_codec,
+        time_base: ms_tb,
+        duration: None,
+        start_time: Some(0),
+        metadata: Metadata::default(),
+    };
+
+    let mut a_codec = CodecParameters::new(CodecId::Aac);
+    a_codec.extra_data = vec![0x11, 0x90];
+    a_codec.audio = Some(AudioParameters {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    let a_stream = Stream {
+        id: StreamId(2),
+        index: 1,
+        media_type: MediaType::Audio,
+        codec: a_codec,
+        time_base: ms_tb,
+        duration: None,
+        start_time: Some(0),
+        metadata: Metadata::default(),
+    };
+
+    let mut cursor = Cursor::new(Vec::new());
+    let mut muxer = MkvMuxer::new(&mut cursor);
+    let v_sid = muxer.add_stream(&v_stream).expect("add video");
+    let a_sid = muxer.add_stream(&a_stream).expect("add audio");
+    muxer.write_header().expect("write header");
+
+    let mut p0 = Packet::new(v_sid, b"IDR0".to_vec(), ms_tb);
+    p0.pts = Some(0);
+    p0.flags = PacketFlags::KEYFRAME;
+    muxer.write_packet(&p0).unwrap();
+
+    let mut p1 = Packet::new(a_sid, b"AAC0".to_vec(), ms_tb);
+    p1.pts = Some(0);
+    p1.flags = PacketFlags::KEYFRAME;
+    muxer.write_packet(&p1).unwrap();
+
+    let mut p2 = Packet::new(v_sid, b"P1".to_vec(), ms_tb);
+    p2.pts = Some(33);
+    muxer.write_packet(&p2).unwrap();
+
+    let mut p3 = Packet::new(v_sid, b"IDR2".to_vec(), ms_tb);
+    p3.pts = Some(1000);
+    p3.duration = Some(33);
+    p3.flags = PacketFlags::KEYFRAME;
+    muxer.write_packet(&p3).unwrap();
+
+    muxer.finalize().expect("finalize mkv");
+    let bytes = cursor.into_inner();
+    assert_eq!(probe_container(&bytes[..16]).format_name, "matroska");
+
+    let mut demux = MkvDemuxer::open(MemorySource::from_vec(bytes)).expect("open muxed mkv");
+    let info = demux.media_info();
+    assert_eq!(info.streams.len(), 2);
+    assert_eq!(info.streams[0].codec.codec_id, CodecId::H264);
+    assert_eq!(info.streams[1].codec.codec_id, CodecId::Aac);
+
+    let r0 = demux.next_packet().unwrap();
+    assert_eq!(r0.data, b"IDR0");
+    assert!(r0.is_keyframe());
+    let r1 = demux.next_packet().unwrap();
+    assert_eq!(r1.data, b"AAC0");
+    let r2 = demux.next_packet().unwrap();
+    assert_eq!(r2.data, b"P1");
+    assert!(!r2.is_keyframe());
+    let r3 = demux.next_packet().unwrap();
+    assert_eq!(r3.data, b"IDR2");
+    assert!(r3.is_keyframe());
+    assert_eq!(r3.pts, Some(1000));
+}

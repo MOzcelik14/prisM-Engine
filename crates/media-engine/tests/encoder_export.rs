@@ -383,3 +383,80 @@ fn export_session_h264_aac_mp4_roundtrip_and_cancel() {
         .expect_err("cancelled export should fail");
     assert!(matches!(err, MediaError::Cancelled));
 }
+
+#[test]
+fn export_session_writes_mkv_and_wav_export_session_roundtrips() {
+    use media_engine::{ExportContainer, WavExportSession};
+
+    let mut cfg = ExportConfig::new(32, 32, 30, 1);
+    cfg.container = ExportContainer::Mkv;
+    cfg.audio = Some(AacEncoderConfig::new(48_000, 2));
+
+    let v_tb = TimeBase::new(1, 30).unwrap();
+    let a_tb = TimeBase::new(1, 48_000).unwrap();
+    let mut mkv_buf = Cursor::new(Vec::new());
+    let mut session = ExportSession::new(&mut mkv_buf, cfg).expect("mkv export session");
+    for i in 0..2_i64 {
+        let mut info = FrameInfo::new(v_tb);
+        info.pts = Some(i);
+        info.duration = Some(1);
+        session
+            .push_video(
+                &make_gradient_yuv420p(32, 32, u8::try_from(i * 20).unwrap_or(0), info),
+                None,
+            )
+            .expect("push video");
+
+        let mut a_info = FrameInfo::new(a_tb);
+        a_info.pts = Some(i * 1024);
+        a_info.duration = Some(1024);
+        let af = AudioFrame::allocate(
+            48_000,
+            ChannelLayout::Stereo,
+            SampleFormat::F32,
+            SampleLayout::Interleaved,
+            1024,
+            a_info,
+        )
+        .unwrap();
+        session.push_audio(&af, None).expect("push audio");
+    }
+    let stats = session.finish(None).expect("finish mkv");
+    assert_eq!(stats.video_packets, 2);
+    assert_eq!(stats.audio_packets, 2);
+
+    let mut dec_mkv = MediaSession::open_mkv_builtin(MemorySource::from_vec(mkv_buf.into_inner()))
+        .expect("open exported mkv");
+    let mut v_cnt = 0_usize;
+    let mut a_cnt = 0_usize;
+    while let Ok((_, frame)) = dec_mkv.next_frame() {
+        match frame {
+            DecodedFrame::Video(_) => v_cnt += 1,
+            DecodedFrame::Audio(_) => a_cnt += 1,
+        }
+    }
+    assert_eq!(v_cnt, 2);
+    assert_eq!(a_cnt, 2);
+
+    let mut wav_buf = Cursor::new(Vec::new());
+    let mut wav = WavExportSession::new(&mut wav_buf, 48_000, 2).expect("wav session");
+    let mut a_info = FrameInfo::new(a_tb);
+    a_info.pts = Some(0);
+    a_info.duration = Some(1024);
+    let wav_af = AudioFrame::allocate(
+        48_000,
+        ChannelLayout::Stereo,
+        SampleFormat::F32,
+        SampleLayout::Interleaved,
+        1024,
+        a_info,
+    )
+    .unwrap();
+    wav.push_audio(&wav_af, None).expect("push wav audio");
+    assert_eq!(wav.finish(None).expect("finish wav"), 1);
+
+    let mut dec_wav = MediaSession::open_auto_builtin(MemorySource::from_vec(wav_buf.into_inner()))
+        .expect("open exported wav");
+    let (_, frame) = dec_wav.next_frame().expect("decode wav");
+    assert!(matches!(frame, DecodedFrame::Audio(_)));
+}
