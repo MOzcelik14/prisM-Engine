@@ -62,6 +62,20 @@ pub struct PredWeightTable {
     pub l1: Vec<RefWeight>,
 }
 
+/// Memory management control operation parsed from `dec_ref_pic_marking()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmcoOp {
+    /// `memory_management_control_operation == 1`: mark a short-term reference picture as unused.
+    MarkShortTermUnused {
+        /// `difference_of_pic_nums_minus1`.
+        difference_of_pic_nums_minus1: u32,
+    },
+    /// `memory_management_control_operation == 5`: mark all reference pictures as unused.
+    ResetAll,
+    /// Other MMCO operation (`2`, `3`, `4`, `6`) not yet tracked in DPB.
+    Other(u32),
+}
+
 /// Parsed H.264 slice header prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceHeader {
@@ -93,6 +107,10 @@ pub struct SliceHeader {
     pub pred_weight_table: Option<PredWeightTable>,
     /// `cabac_init_idc` (`0..=2`, present in P/B CABAC slices; `0` otherwise).
     pub cabac_init_idc: u8,
+    /// `dec_ref_pic_marking()` memory management control operations.
+    pub mmco_ops: Vec<MmcoOp>,
+    /// `disable_deblocking_filter_idc` (`0` = enabled, `1` = disabled).
+    pub disable_deblocking_filter_idc: u32,
 }
 
 impl SliceHeader {
@@ -156,6 +174,8 @@ impl SliceHeader {
             ref_pic_list_mod_l1: Vec::new(),
             pred_weight_table: None,
             cabac_init_idc: 0,
+            mmco_ops: Vec::new(),
+            disable_deblocking_filter_idc: 0,
         })
     }
 
@@ -231,30 +251,7 @@ impl SliceHeader {
         }
 
         if nal_ref_idc != 0 {
-            if unit_type == NalUnitType::SliceIdr {
-                let _no_output_of_prior_pics_flag = br.read_bit()?;
-                let _long_term_reference_flag = br.read_bit()?;
-            } else if br.read_bit()? {
-                // adaptive_ref_pic_marking_mode_flag == 1
-                loop {
-                    let op = br.read_ue()?;
-                    if op == 0 {
-                        break;
-                    }
-                    if matches!(op, 1 | 3) {
-                        let _ = br.read_ue()?;
-                    }
-                    if op == 2 {
-                        let _ = br.read_ue()?;
-                    }
-                    if op == 3 || op == 6 {
-                        let _ = br.read_ue()?;
-                    }
-                    if op == 4 {
-                        let _ = br.read_ue()?;
-                    }
-                }
-            }
+            parse_dec_ref_pic_marking(br, unit_type, &mut hdr.mmco_ops)?;
         }
 
         if pps.cabac && !matches!(hdr.slice_type, SliceType::I | SliceType::Si) {
@@ -271,6 +268,7 @@ impl SliceHeader {
 
         if pps.deblocking_filter_control_present_flag {
             let disable_dbf = br.read_ue()?;
+            hdr.disable_deblocking_filter_idc = disable_dbf;
             if disable_dbf != 1 {
                 let _alpha = br.read_se()?;
                 let _beta = br.read_se()?;
@@ -279,6 +277,44 @@ impl SliceHeader {
 
         Ok(hdr)
     }
+}
+
+fn parse_dec_ref_pic_marking(
+    br: &mut BitReader<'_>,
+    unit_type: NalUnitType,
+    mmco_ops: &mut Vec<MmcoOp>,
+) -> Result<()> {
+    if unit_type == NalUnitType::SliceIdr {
+        let _no_output_of_prior_pics_flag = br.read_bit()?;
+        let _long_term_reference_flag = br.read_bit()?;
+    } else if br.read_bit()? {
+        loop {
+            let op = br.read_ue()?;
+            if op == 0 {
+                break;
+            }
+            match op {
+                1 => {
+                    let difference_of_pic_nums_minus1 = br.read_ue()?;
+                    mmco_ops.push(MmcoOp::MarkShortTermUnused {
+                        difference_of_pic_nums_minus1,
+                    });
+                }
+                2 | 4 | 6 => {
+                    let _ = br.read_ue()?;
+                    mmco_ops.push(MmcoOp::Other(op));
+                }
+                3 => {
+                    let _ = br.read_ue()?;
+                    let _ = br.read_ue()?;
+                    mmco_ops.push(MmcoOp::Other(op));
+                }
+                5 => mmco_ops.push(MmcoOp::ResetAll),
+                _ => mmco_ops.push(MmcoOp::Other(op)),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_weight_list(

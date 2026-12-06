@@ -353,9 +353,25 @@ impl H264Decoder {
             self.mb_ctx = mb_ctx;
             return decode_res;
         }
-        deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
+        if slice.disable_deblocking_filter_idc != 1 {
+            deblock_frame(&mut frame, mb_w, mb_h, &mb_ctx.mb_qps, &mb_ctx.mb_is_intra);
+        }
 
         if hdr.nal_ref_idc != 0 {
+            let has_mmco_reset = slice
+                .mmco_ops
+                .iter()
+                .any(|op| matches!(op, crate::h264::slice::MmcoOp::ResetAll));
+            for ev in self
+                .dpb
+                .apply_mmco(&slice.mmco_ops, slice.frame_num, cfg.max_frame_num)
+            {
+                self.frame_pool.release(ev);
+            }
+            if has_mmco_reset {
+                self.prev_poc_msb = 0;
+                self.prev_poc_lsb = 0;
+            }
             if let Some(evicted) = self.dpb.push_reference_with_col_evict(
                 frame.clone(),
                 slice.frame_num,

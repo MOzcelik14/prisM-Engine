@@ -433,3 +433,41 @@ fn dpb_deblock_inter_and_pslice_decode() {
             .all(|&p| p == 128)
     );
 }
+
+#[test]
+fn dpb_mmco_marks_short_term_unused_and_resets() {
+    use media_codecs::h264::dpb::DecodedPictureBuffer;
+    use media_codecs::h264::slice::MmcoOp;
+    use media_video::{PixelFormat, VideoFrame};
+
+    let mut dpb = DecodedPictureBuffer::new(4);
+    for (fn_val, poc) in [(0_u32, 0_i32), (1, 8), (2, 4), (3, 16)] {
+        let vf = VideoFrame::allocate(
+            16,
+            16,
+            PixelFormat::Yuv420p,
+            FrameInfo::new(TimeBase::MPEG_TS),
+        )
+        .unwrap();
+        dpb.push_reference(vf, fn_val, poc);
+    }
+    assert_eq!(dpb.len(), 4);
+
+    // At frame_num=4, MMCO op=1 with difference_of_pic_nums_minus1=1 removes picNumX = 4 - 2 = 2.
+    let evicted = dpb.apply_mmco(
+        &[MmcoOp::MarkShortTermUnused {
+            difference_of_pic_nums_minus1: 1,
+        }],
+        4,
+        16,
+    );
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(dpb.len(), 3);
+    assert!(dpb.get_ref_l0(0).is_some_and(|r| r.frame_num == 3));
+    assert!(dpb.get_ref_l0(1).is_some_and(|r| r.frame_num == 1));
+    assert!(dpb.get_ref_l0(2).is_some_and(|r| r.frame_num == 0));
+
+    let reset_evicted = dpb.apply_mmco(&[MmcoOp::ResetAll], 5, 16);
+    assert_eq!(reset_evicted.len(), 3);
+    assert!(dpb.is_empty());
+}

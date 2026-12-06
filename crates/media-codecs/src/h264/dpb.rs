@@ -73,6 +73,42 @@ impl DecodedPictureBuffer {
         let _ = self.push_reference_with_col_evict(frame, frame_num, poc, col_zero);
     }
 
+    /// Applies `dec_ref_pic_marking()` MMCO commands and returns any removed frames for pooling.
+    pub fn apply_mmco(
+        &mut self,
+        ops: &[crate::h264::slice::MmcoOp],
+        cur_frame_num: u32,
+        max_frame_num: u32,
+    ) -> Vec<VideoFrame> {
+        use crate::h264::slice::MmcoOp;
+        let mut evicted = Vec::new();
+        let mod_fn = max_frame_num.max(1);
+        for &op in ops {
+            match op {
+                MmcoOp::MarkShortTermUnused {
+                    difference_of_pic_nums_minus1,
+                } => {
+                    let sub = (difference_of_pic_nums_minus1 + 1) % mod_fn;
+                    let pic_num_x = if cur_frame_num >= sub {
+                        cur_frame_num - sub
+                    } else {
+                        cur_frame_num + mod_fn - sub
+                    };
+                    if let Some(pos) = self.refs.iter().position(|r| r.frame_num == pic_num_x)
+                        && let Some(removed) = self.refs.remove(pos)
+                    {
+                        evicted.push(removed.frame);
+                    }
+                }
+                MmcoOp::ResetAll => {
+                    evicted.extend(self.refs.drain(..).map(|r| r.frame));
+                }
+                MmcoOp::Other(_) => {}
+            }
+        }
+        evicted
+    }
+
     /// Inserts a newly decoded reference picture, returning any evicted oldest frame
     /// for buffer pooling.
     pub fn push_reference_with_col_evict(
