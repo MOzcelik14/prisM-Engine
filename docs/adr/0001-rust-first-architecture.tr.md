@@ -6,7 +6,7 @@
 Kabul Edildi
 
 ## Bağlam
-**prisM. Engine**, Linux, Windows ve macOS üzerinde yüksek performanslı multimedya uygulamalarına (**triM**, **steM**, **beaM**) güç verirken güvenilmeyen ikili medya akışlarını güvenli biçimde işlemelidir.
+**prisM. Engine**, Linux, Windows ve macOS üzerinde yüksek performanslı video ve medya işleme uygulamalarına (**triM**, **beaM**) güç verirken güvenilmeyen ikili medya akışlarını güvenli biçimde işlemelidir.
 
 ## Karar
 1. **Rust birincil uygulama dilidir:** Tüm temel tipler, G/Ç, kapsayıcı ayrıştırma, çerçeve tamponları ve yerel kodekler Rust ile geliştirilir.

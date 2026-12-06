@@ -6,7 +6,7 @@
 Accepted
 
 ## Context
-**prisM. Engine** must power high-performance multimedia applications (**triM**, **steM**, **beaM**) across Linux, Windows, and macOS while processing untrusted binary media streams safely.
+**prisM. Engine** must power high-performance video and media-processing applications (**triM**, **beaM**) across Linux, Windows, and macOS while processing untrusted binary media streams safely.
 
 ## Decision
 1. **Rust is the primary implementation language** for all core types, I/O, container parsing, frame buffers, and native codecs.
