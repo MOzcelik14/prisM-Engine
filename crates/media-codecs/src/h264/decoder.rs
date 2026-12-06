@@ -287,7 +287,9 @@ impl H264Decoder {
     ) -> Result<()> {
         if hdr.unit_type == NalUnitType::SliceIdr {
             self.drain_reorder_buf();
-            self.dpb.clear();
+            for evicted in self.dpb.drain_frames() {
+                self.frame_pool.release(evicted);
+            }
             self.prev_poc_msb = 0;
             self.prev_poc_lsb = 0;
         }
@@ -378,6 +380,7 @@ impl H264Decoder {
         mb_ctx.scaling_lists = scaling_lists;
         let decode_res = self.decode_slice_body(&mut br, &slice, &cfg, &mut frame, &mut mb_ctx);
         if decode_res.is_err() {
+            self.frame_pool.release(frame);
             self.mb_ctx = mb_ctx;
             return decode_res;
         }

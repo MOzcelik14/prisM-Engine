@@ -73,7 +73,8 @@ Bu yol haritası **prisM. Engine** için aşamalı mühendislik hedeflerini, mot
 
 ## Faz 7 — Tam Uygulama Entegrasyonu (Devam Ediyor)
 - [x] **triM.** (`trim-media` yerel analiz + kare çözme + sürekli ileri oynatma ve FFmpeg fallback) için `feat/prism-engine-integration` branch'i açıldı ve doğrulandı (**prisM. Engine** yalnızca **triM.** gibi video kurgu ve dönüştürme uygulamalarına odaklandığı için **steM.** gibi DAW'lar ve **beaM.** gibi fotoğraf uygulamaları kapsam dışıdır)
-- [ ] Kalan **triM.** H.264/AAC/MP4 yollarının FFmpeg'den arındırılması (`ThumbnailGenerator`, `WaveformGenerator`, `ExportSession` ile `trim-export`, `proxy.rs` ve `PersistentSeekDecoder` halka tamponu)
-- [ ] H.264 çözme kararlılığı/hızlandırması (`CabacMbState` yeniden kullanımı, DPB tampon havuzlama, SIMD `deblock`/`idct`) ve H.264-dışı/4K akışlar için `CodecRegistry` (gerektiğinde `media-ffi`) üzerinden donanım hızlandırmalı arka uçlar
+- [x] **triM.** H.264/AAC/MP4/MKV/WAV/Opus/AV1 yolları **prisM. Engine**'e geçirildi (`ThumbnailGenerator`, `WaveformGenerator`, `ExportSession` / `MkvMuxer` / `WavExportSession` ile `trim-export`, `proxy.rs` ve `PersistentSeekDecoder`; desteklenmeyen formatlar için FFmpeg fallback korunuyor)
+- [x] `CabacMbState` yeniden kullanımı, DPB tampon havuzlama (`drain_frames` + `apply_mmco` + IDR geri dönüşümü), saf-Rust `OpusDecoder`, `Av1Decoder` (`rav1d`) ve `MkvMuxer`/`WavMuxer`
+- [ ] İleri H.264 çözme/kodlama hızlandırması (SIMD `deblock`/`idct`, P-kare/CABAC kodlama) ve H.264-dışı/4K akışlar için `CodecRegistry` (gerektiğinde `media-ffi`) üzerinden donanım hızlandırmalı arka uçlar
 
 **Çıkış Kriteri:** **triM.** desteklenen formatlarda sıfır çalışma zamanı FFmpeg bağımlılığı ile uçtan uca kurgu iş akışlarını çalıştırır.

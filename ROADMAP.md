@@ -73,7 +73,8 @@ Before enabling `prisM. Engine` behind `triM.`'s backend trait (strangler patter
 
 ## Phase 7 — Full Application Integration (In Progress)
 - [x] Initial `feat/prism-engine-integration` branch opened and verified for **triM.** (`trim-media` native probe + frame decode + continuous forward playback with FFmpeg fallback); **prisM. Engine** focuses strictly on video/media editing and conversion apps like **triM.** (dedicated DAWs like **steM.** and photo editors like **beaM.** are out of scope)
-- [ ] Migrate remaining **triM.** H.264/AAC/MP4 paths off FFmpeg (`ThumbnailGenerator`, `WaveformGenerator`, `trim-export` via `ExportSession`, `proxy.rs`, and `PersistentSeekDecoder` ring-buffer)
-- [ ] Further H.264 decode stabilization/speedup (`CabacMbState` reuse, DPB frame pooling, SIMD `deblock`/`idct`) and hardware-accelerated backends via `CodecRegistry` (and `media-ffi` where justified) for non-H.264/4K streams
+- [x] Migrated **triM.** H.264/AAC/MP4/MKV/WAV/Opus/AV1 paths to **prisM. Engine** (`ThumbnailGenerator`, `WaveformGenerator`, `trim-export` via `ExportSession` / `MkvMuxer` / `WavExportSession`, `proxy.rs`, and `PersistentSeekDecoder`) with FFmpeg fallback for unsupported formats
+- [x] `CabacMbState` reuse, DPB frame pooling (`drain_frames` + `apply_mmco` + IDR recycling), pure-Rust `OpusDecoder`, `Av1Decoder` (`rav1d`), and `MkvMuxer`/`WavMuxer`
+- [ ] Further H.264 decode/encode speedup (SIMD `deblock`/`idct`, P-frame/CABAC encoding) and hardware-accelerated backends via `CodecRegistry` (and `media-ffi` where justified) for non-H.264/4K streams
 
 **Exit Criteria:** **triM.** runs end-to-end editing workflows on supported formats with zero runtime FFmpeg dependency.
