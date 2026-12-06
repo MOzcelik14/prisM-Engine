@@ -5,6 +5,7 @@
 //! [`Decoder`] and [`Encoder`] traits, keeping foreign details isolated.
 
 pub mod aac;
+pub mod av1;
 pub mod bitwriter;
 pub mod decoder;
 pub mod encoder;
@@ -17,6 +18,7 @@ pub mod registry;
 pub mod vorbis_alac;
 
 pub use aac::{AacDecoder, AacEncoder, AacEncoderConfig};
+pub use av1::Av1Decoder;
 pub use decoder::{DecodedFrame, Decoder};
 pub use encoder::Encoder;
 pub use flac::FlacDecoder;

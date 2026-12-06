@@ -41,6 +41,22 @@ pub fn register_builtin_decoders(registry: &mut CodecRegistry) {
     );
     registry.register_decoder(
         CodecDescriptor {
+            codec_id: CodecId::Av1,
+            implementation_name: "prism-rav1d-av1",
+            capabilities: CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(crate::av1::Av1Decoder::new(params)?))),
+    );
+    register_builtin_audio_decoders(registry);
+}
+
+fn register_builtin_audio_decoders(registry: &mut CodecRegistry) {
+    registry.register_decoder(
+        CodecDescriptor {
             codec_id: CodecId::Aac,
             implementation_name: "prism-aac",
             capabilities: CodecCapabilities {

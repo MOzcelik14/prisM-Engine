@@ -83,7 +83,7 @@ fn unsupported_format_and_codec_return_deterministic_errors() {
     let mut registry = CodecRegistry::new();
     register_builtin_decoders(&mut registry);
 
-    for codec in [CodecId::Vp9, CodecId::Av1, CodecId::H265] {
+    for codec in [CodecId::Vp9, CodecId::H265] {
         assert!(!registry.supports_decoder(&codec));
         let params = CodecParameters::new(codec.clone());
         let Err(err) = registry.create_decoder(&params) else {
