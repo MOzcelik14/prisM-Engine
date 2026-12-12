@@ -6,6 +6,7 @@
 
 pub mod aac;
 pub mod av1;
+pub mod av1_enc;
 pub mod bitwriter;
 pub mod decoder;
 pub mod encoder;
@@ -13,18 +14,21 @@ pub mod flac;
 pub mod h264;
 pub mod mp3;
 pub mod opus;
+pub mod opus_enc;
 pub mod pcm;
 pub mod registry;
 pub mod vorbis_alac;
 
 pub use aac::{AacDecoder, AacEncoder, AacEncoderConfig};
 pub use av1::Av1Decoder;
+pub use av1_enc::{Av1Encoder, Av1EncoderConfig};
 pub use decoder::{DecodedFrame, Decoder};
 pub use encoder::Encoder;
 pub use flac::FlacDecoder;
 pub use h264::{H264Encoder, H264EncoderConfig, register_builtin_decoders};
 pub use mp3::Mp3Decoder;
 pub use opus::OpusDecoder;
+pub use opus_enc::{OpusEncoder, OpusEncoderConfig};
 pub use pcm::{PcmDecoder, PcmEncoder};
 pub use registry::{
     CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory, EncoderFactory,
@@ -68,5 +72,29 @@ pub fn register_builtin_encoders(registry: &mut CodecRegistry) {
             },
         },
         Box::new(|params| Ok(Box::new(PcmEncoder::new(params)?))),
+    );
+    registry.register_encoder(
+        CodecDescriptor {
+            codec_id: media_core::CodecId::Av1,
+            implementation_name: "prism-av1-enc",
+            capabilities: CodecCapabilities {
+                decode: false,
+                encode: true,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(Av1Encoder::from_codec_parameters(params)?))),
+    );
+    registry.register_encoder(
+        CodecDescriptor {
+            codec_id: media_core::CodecId::Opus,
+            implementation_name: "prism-opus-enc",
+            capabilities: CodecCapabilities {
+                decode: false,
+                encode: true,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(OpusEncoder::from_codec_parameters(params)?))),
     );
 }

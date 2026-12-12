@@ -1,4 +1,4 @@
-//! High-level MP4 export session (`H.264` + `AAC-LC`) with cancellation support.
+//! High-level container export session (`MP4`/`MKV` `H.264`+`AAC-LC`, `WebM` `AV1`+`Opus`, and `WAV` `PCM`) with cancellation support.
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
@@ -6,9 +6,10 @@ use std::path::Path;
 
 use media_audio::AudioFrame;
 use media_codecs::{
-    AacEncoder, AacEncoderConfig, DecodedFrame, Encoder, H264Encoder, H264EncoderConfig, PcmEncoder,
+    AacEncoder, AacEncoderConfig, Av1Encoder, Av1EncoderConfig, DecodedFrame, Encoder, H264Encoder,
+    H264EncoderConfig, OpusEncoder, OpusEncoderConfig, PcmEncoder,
 };
-use media_container::{MkvMuxer, Mp4Muxer, Muxer, WavMuxer};
+use media_container::{MkvMuxer, Mp4Muxer, Muxer, WavMuxer, WebmMuxer};
 use media_core::{
     AudioParameters, CodecId, CodecParameters, MediaError, MediaType, Metadata, Packet, Result,
     Stream, StreamId, TimeBase,
@@ -25,11 +26,14 @@ pub enum ExportContainer {
     Mp4,
     /// Matroska (`.mkv`) container.
     Mkv,
+    /// `WebM` (`.webm`) container (`AV1` video + `Opus` audio).
+    Webm,
 }
 
 enum SessionMuxer<W> {
     Mp4(Mp4Muxer<W>),
     Mkv(MkvMuxer<W>),
+    Webm(WebmMuxer<W>),
 }
 
 impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
@@ -37,6 +41,7 @@ impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
         match self {
             Self::Mp4(m) => m.format_name(),
             Self::Mkv(m) => m.format_name(),
+            Self::Webm(m) => m.format_name(),
         }
     }
 
@@ -44,6 +49,7 @@ impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
         match self {
             Self::Mp4(m) => m.add_stream(stream),
             Self::Mkv(m) => m.add_stream(stream),
+            Self::Webm(m) => m.add_stream(stream),
         }
     }
 
@@ -51,6 +57,7 @@ impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
         match self {
             Self::Mp4(m) => m.write_header(),
             Self::Mkv(m) => m.write_header(),
+            Self::Webm(m) => m.write_header(),
         }
     }
 
@@ -58,6 +65,7 @@ impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
         match self {
             Self::Mp4(m) => m.write_packet(packet),
             Self::Mkv(m) => m.write_packet(packet),
+            Self::Webm(m) => m.write_packet(packet),
         }
     }
 
@@ -65,6 +73,77 @@ impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
         match self {
             Self::Mp4(m) => m.finalize(),
             Self::Mkv(m) => m.finalize(),
+            Self::Webm(m) => m.finalize(),
+        }
+    }
+}
+
+enum SessionVideoEncoder {
+    H264(H264Encoder),
+    Av1(Box<Av1Encoder>),
+}
+
+impl Encoder for SessionVideoEncoder {
+    fn codec_id(&self) -> CodecId {
+        match self {
+            Self::H264(e) => e.codec_id(),
+            Self::Av1(e) => e.codec_id(),
+        }
+    }
+
+    fn send_frame(&mut self, frame: &DecodedFrame) -> Result<()> {
+        match self {
+            Self::H264(e) => e.send_frame(frame),
+            Self::Av1(e) => e.send_frame(frame),
+        }
+    }
+
+    fn receive_packet(&mut self) -> Result<Packet> {
+        match self {
+            Self::H264(e) => e.receive_packet(),
+            Self::Av1(e) => e.receive_packet(),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self {
+            Self::H264(e) => e.flush(),
+            Self::Av1(e) => e.flush(),
+        }
+    }
+}
+
+enum SessionAudioEncoder {
+    Aac(AacEncoder),
+    Opus(Box<OpusEncoder>),
+}
+
+impl Encoder for SessionAudioEncoder {
+    fn codec_id(&self) -> CodecId {
+        match self {
+            Self::Aac(e) => e.codec_id(),
+            Self::Opus(e) => e.codec_id(),
+        }
+    }
+
+    fn send_frame(&mut self, frame: &DecodedFrame) -> Result<()> {
+        match self {
+            Self::Aac(e) => e.send_frame(frame),
+            Self::Opus(e) => e.send_frame(frame),
+        }
+    }
+
+    fn receive_packet(&mut self) -> Result<Packet> {
+        match self {
+            Self::Aac(e) => e.receive_packet(),
+            Self::Opus(e) => e.receive_packet(),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self {
+            Self::Aac(e) => e.flush(),
+            Self::Opus(e) => e.flush(),
         }
     }
 }
@@ -98,6 +177,14 @@ impl ExportConfig {
             metadata: Metadata::default(),
         }
     }
+
+    /// Creates a `WebM` (AV1 + Opus) video+audio export configuration.
+    pub fn new_webm(width: u32, height: u32, fps_num: u32, fps_den: u32) -> Self {
+        Self {
+            container: ExportContainer::Webm,
+            ..Self::new(width, height, fps_num, fps_den)
+        }
+    }
 }
 
 /// Summary statistics returned by [`ExportSession::finish`].
@@ -109,13 +196,13 @@ pub struct ExportStats {
     pub audio_packets: u64,
 }
 
-/// High-level MP4 export pipeline encoding raw [`VideoFrame`] and [`AudioFrame`] streams
-/// into an ISO BMFF container using native `H264Encoder` and `AacEncoder`.
+/// High-level container export pipeline encoding raw [`VideoFrame`] and [`AudioFrame`] streams
+/// using native `H264Encoder` + `AacEncoder` (`Mp4`/`Mkv`) or `Av1Encoder` + `OpusEncoder` (`Webm`).
 pub struct ExportSession<W: Write + Seek + Send> {
     muxer: SessionMuxer<W>,
-    video_encoder: H264Encoder,
+    video_encoder: SessionVideoEncoder,
     video_stream_id: StreamId,
-    audio_encoder: Option<AacEncoder>,
+    audio_encoder: Option<SessionAudioEncoder>,
     audio_stream_id: StreamId,
     stats: ExportStats,
 }
@@ -129,11 +216,52 @@ impl ExportSession<BufWriter<File>> {
 }
 
 impl<W: Write + Seek + Send> ExportSession<W> {
-    /// Creates a new [`ExportSession`] writing MP4 output to `writer`.
+    /// Creates a new [`ExportSession`] writing container output to `writer`.
     pub fn new(writer: W, config: ExportConfig) -> Result<Self> {
-        let video_encoder = H264Encoder::new(config.video)?;
-        let video_params = video_encoder.codec_parameters(config.fps_num, config.fps_den);
-        let video_tb = TimeBase::new(config.fps_den.max(1), config.fps_num.max(1))?;
+        let fps_num = config.fps_num.max(1);
+        let fps_den = config.fps_den.max(1);
+
+        let (video_encoder, video_params, audio_encoder, mut muxer) = match config.container {
+            ExportContainer::Mp4 | ExportContainer::Mkv => {
+                let v_enc = H264Encoder::new(config.video)?;
+                let v_params = v_enc.codec_parameters(fps_num, fps_den);
+                let a_enc = config
+                    .audio
+                    .map(AacEncoder::new)
+                    .transpose()?
+                    .map(SessionAudioEncoder::Aac);
+                let mux = match config.container {
+                    ExportContainer::Mp4 => SessionMuxer::Mp4(Mp4Muxer::new(writer)),
+                    ExportContainer::Mkv => SessionMuxer::Mkv(MkvMuxer::new(writer)),
+                    ExportContainer::Webm => unreachable!(),
+                };
+                (SessionVideoEncoder::H264(v_enc), v_params, a_enc, mux)
+            }
+            ExportContainer::Webm => {
+                let mut av1_cfg = Av1EncoderConfig::new(
+                    config.video.width,
+                    config.video.height,
+                    fps_num,
+                    fps_den,
+                );
+                av1_cfg.keyframe_interval = config.video.keyframe_interval.max(1);
+                let v_enc = Av1Encoder::new(av1_cfg)?;
+                let v_params = v_enc.codec_parameters();
+                let a_enc = config
+                    .audio
+                    .map(|a| OpusEncoder::new(OpusEncoderConfig::new(48_000, a.channels)))
+                    .transpose()?
+                    .map(|enc| SessionAudioEncoder::Opus(Box::new(enc)));
+                (
+                    SessionVideoEncoder::Av1(Box::new(v_enc)),
+                    v_params,
+                    a_enc,
+                    SessionMuxer::Webm(WebmMuxer::new(writer)),
+                )
+            }
+        };
+
+        let video_tb = TimeBase::new(fps_den, fps_num)?;
         let video_stream_id = StreamId(1);
         let video_stream = Stream {
             id: video_stream_id,
@@ -146,17 +274,14 @@ impl<W: Write + Seek + Send> ExportSession<W> {
             metadata: config.metadata.clone(),
         };
 
-        let audio_encoder = config.audio.map(AacEncoder::new).transpose()?;
         let audio_stream_id = StreamId(2);
-
-        let mut muxer = match config.container {
-            ExportContainer::Mp4 => SessionMuxer::Mp4(Mp4Muxer::new(writer)),
-            ExportContainer::Mkv => SessionMuxer::Mkv(MkvMuxer::new(writer)),
-        };
         muxer.add_stream(&video_stream)?;
 
         if let Some(ref a_enc) = audio_encoder {
-            let a_params = a_enc.codec_parameters();
+            let a_params = match a_enc {
+                SessionAudioEncoder::Aac(enc) => enc.codec_parameters(),
+                SessionAudioEncoder::Opus(enc) => enc.codec_parameters(),
+            };
             let sample_rate = a_params
                 .audio
                 .as_ref()

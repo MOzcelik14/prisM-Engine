@@ -6,4 +6,4 @@ pub(crate) mod elements;
 pub mod muxer;
 
 pub use demuxer::MkvDemuxer;
-pub use muxer::MkvMuxer;
+pub use muxer::{MkvMuxer, WebmMuxer};

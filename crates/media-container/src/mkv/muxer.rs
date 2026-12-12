@@ -9,7 +9,8 @@ use media_core::{
 };
 
 use crate::mkv::elements::{
-    ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_EBML, ID_INFO, ID_SEGMENT, ID_SIMPLE_BLOCK, ID_TRACKS,
+    ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CUES, ID_EBML, ID_INFO, ID_SEGMENT, ID_SIMPLE_BLOCK,
+    ID_TRACKS,
 };
 use crate::muxer::Muxer;
 
@@ -41,7 +42,42 @@ const ID_SAMPLING_FREQ: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
 const ID_BIT_DEPTH: u32 = 0x6264;
 
+const ID_CUE_POINT: u32 = 0xBB;
+const ID_CUE_TIME: u32 = 0xB3;
+const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
+const ID_CUE_TRACK: u32 = 0xF7;
+const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
+
 const MAX_CLUSTER_SPAN_MS: i64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EbmlProfile {
+    Matroska,
+    Webm,
+}
+
+impl EbmlProfile {
+    const fn doc_type(self) -> &'static str {
+        match self {
+            Self::Matroska => "matroska",
+            Self::Webm => "webm",
+        }
+    }
+
+    const fn format_name(self) -> &'static str {
+        match self {
+            Self::Matroska => "matroska",
+            Self::Webm => "webm",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CueEntry {
+    time_ms: u64,
+    track_number: u64,
+    cluster_rel_pos: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MkvMuxerState {
@@ -56,9 +92,10 @@ struct MkvMuxTrack {
     stream: Stream,
 }
 
-/// Matroska (`.mkv`) muxer writing EBML headers, `Info`, `Tracks`, and `Cluster` `SimpleBlock`s.
+/// Matroska (`.mkv`) muxer writing EBML headers, `Info`, `Tracks`, `Cluster` `SimpleBlock`s, and `Cues`.
 pub struct MkvMuxer<W> {
     writer: W,
+    profile: EbmlProfile,
     state: MkvMuxerState,
     tracks: Vec<MkvMuxTrack>,
     stream_map: HashMap<StreamId, usize>,
@@ -66,16 +103,55 @@ pub struct MkvMuxer<W> {
     segment_data_offset: u64,
     duration_value_offset: u64,
     cluster_ts_ms: Option<i64>,
+    cluster_cue_track: Option<u64>,
     cluster_buf: Vec<u8>,
+    cues: Vec<CueEntry>,
     max_end_ms: i64,
     last_pts_ms: Vec<i64>,
+}
+
+/// `WebM` (`.webm`) muxer writing EBML (`DocType = "webm"`), `Info`, `Tracks` (`V_AV1`/`V_VP9`, `A_OPUS`/`A_VORBIS`), `Cluster` `SimpleBlock`s, and `Cues`.
+pub struct WebmMuxer<W>(MkvMuxer<W>);
+
+impl<W: Write + Seek + Send> WebmMuxer<W> {
+    /// Creates a new `WebM` muxer writing into `writer`.
+    pub fn new(writer: W) -> Self {
+        Self(MkvMuxer::with_profile(writer, EbmlProfile::Webm))
+    }
+}
+
+impl<W: Write + Seek + Send> Muxer for WebmMuxer<W> {
+    fn format_name(&self) -> &str {
+        self.0.format_name()
+    }
+
+    fn add_stream(&mut self, stream: &Stream) -> Result<StreamId> {
+        self.0.add_stream(stream)
+    }
+
+    fn write_header(&mut self) -> Result<()> {
+        self.0.write_header()
+    }
+
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        self.0.write_packet(packet)
+    }
+
+    fn finalize(&mut self) -> Result<()> {
+        self.0.finalize()
+    }
 }
 
 impl<W: Write + Seek + Send> MkvMuxer<W> {
     /// Creates a new Matroska muxer writing into `writer`.
     pub fn new(writer: W) -> Self {
+        Self::with_profile(writer, EbmlProfile::Matroska)
+    }
+
+    fn with_profile(writer: W, profile: EbmlProfile) -> Self {
         Self {
             writer,
+            profile,
             state: MkvMuxerState::Init,
             tracks: Vec::new(),
             stream_map: HashMap::new(),
@@ -83,7 +159,9 @@ impl<W: Write + Seek + Send> MkvMuxer<W> {
             segment_data_offset: 0,
             duration_value_offset: 0,
             cluster_ts_ms: None,
+            cluster_cue_track: None,
             cluster_buf: Vec::new(),
+            cues: Vec::new(),
             max_end_ms: 0,
             last_pts_ms: Vec::new(),
         }
@@ -93,8 +171,18 @@ impl<W: Write + Seek + Send> MkvMuxer<W> {
         let Some(ts_ms) = self.cluster_ts_ms.take() else {
             return Ok(());
         };
+        let cue_track = self.cluster_cue_track.take();
         if self.cluster_buf.is_empty() {
             return Ok(());
+        }
+
+        let cluster_pos = self.writer.stream_position()?;
+        if let Some(track_number) = cue_track {
+            self.cues.push(CueEntry {
+                time_ms: u64::try_from(ts_ms.max(0)).unwrap_or(0),
+                track_number,
+                cluster_rel_pos: cluster_pos.saturating_sub(self.segment_data_offset),
+            });
         }
 
         let mut payload = Vec::with_capacity(16 + self.cluster_buf.len());
@@ -117,16 +205,16 @@ impl<W: Write + Seek + Send> MkvMuxer<W> {
 
 impl<W: Write + Seek + Send> Muxer for MkvMuxer<W> {
     fn format_name(&self) -> &'static str {
-        "matroska"
+        self.profile.format_name()
     }
 
     fn add_stream(&mut self, stream: &Stream) -> Result<StreamId> {
         if self.state != MkvMuxerState::Init {
             return Err(MediaError::InvalidData(
-                "cannot add MKV stream after header was written".to_owned(),
+                "cannot add MKV/WebM stream after header was written".to_owned(),
             ));
         }
-        let _ = map_mkv_codec_id(&stream.codec)?;
+        let _ = map_codec_id(self.profile, &stream.codec)?;
         let idx = self.tracks.len();
         let track_number = u64::try_from(idx + 1)
             .map_err(|_| MediaError::InvalidData("track count overflow".to_owned()))?;
@@ -164,7 +252,7 @@ impl<W: Write + Seek + Send> Muxer for MkvMuxer<W> {
         write_ebml_uint_elem(&mut ebml_body, ID_EBML_READ_VERSION, 1);
         write_ebml_uint_elem(&mut ebml_body, ID_EBML_MAX_ID_LENGTH, 4);
         write_ebml_uint_elem(&mut ebml_body, ID_EBML_MAX_SIZE_LENGTH, 8);
-        write_ebml_str_elem(&mut ebml_body, ID_DOC_TYPE, "matroska");
+        write_ebml_str_elem(&mut ebml_body, ID_DOC_TYPE, self.profile.doc_type());
         write_ebml_uint_elem(&mut ebml_body, ID_DOC_TYPE_VERSION, 4);
         write_ebml_uint_elem(&mut ebml_body, ID_DOC_TYPE_READ_VERSION, 2);
         let mut ebml_hdr = Vec::with_capacity(8 + ebml_body.len());
@@ -207,7 +295,7 @@ impl<W: Write + Seek + Send> Muxer for MkvMuxer<W> {
         // 4. Tracks
         let mut tracks_body = Vec::new();
         for track in &self.tracks {
-            let entry = build_track_entry(track)?;
+            let entry = build_track_entry(self.profile, track)?;
             write_ebml_id(&mut tracks_body, ID_TRACK_ENTRY);
             write_vint_size(&mut tracks_body, entry.len() as u64);
             tracks_body.extend_from_slice(&entry);
@@ -261,6 +349,15 @@ impl<W: Write + Seek + Send> Muxer for MkvMuxer<W> {
         if need_new_cluster {
             self.flush_cluster()?;
             self.cluster_ts_ms = Some(pts_ms);
+            let has_video = self
+                .tracks
+                .iter()
+                .any(|t| t.stream.media_type == MediaType::Video);
+            if is_keyframe && (is_video || !has_video) {
+                self.cluster_cue_track = Some(self.tracks[track_idx].track_number);
+            }
+        } else if self.cluster_cue_track.is_none() && is_video && is_keyframe {
+            self.cluster_cue_track = Some(self.tracks[track_idx].track_number);
         }
 
         let c_ts = self.cluster_ts_ms.unwrap_or(pts_ms);
@@ -291,6 +388,25 @@ impl<W: Write + Seek + Send> Muxer for MkvMuxer<W> {
         }
 
         self.flush_cluster()?;
+        if !self.cues.is_empty() {
+            let mut cues_body = Vec::new();
+            for cue in &self.cues {
+                let mut pos_body = Vec::new();
+                write_ebml_uint_elem(&mut pos_body, ID_CUE_TRACK, cue.track_number);
+                write_ebml_uint_elem(&mut pos_body, ID_CUE_CLUSTER_POSITION, cue.cluster_rel_pos);
+
+                let mut point_body = Vec::new();
+                write_ebml_uint_elem(&mut point_body, ID_CUE_TIME, cue.time_ms);
+                write_ebml_bytes_elem(&mut point_body, ID_CUE_TRACK_POSITIONS, &pos_body);
+
+                write_ebml_bytes_elem(&mut cues_body, ID_CUE_POINT, &point_body);
+            }
+            let mut cues_elem = Vec::with_capacity(8 + cues_body.len());
+            write_ebml_id(&mut cues_elem, ID_CUES);
+            write_vint_size(&mut cues_elem, cues_body.len() as u64);
+            cues_elem.extend_from_slice(&cues_body);
+            self.writer.write_all(&cues_elem)?;
+        }
         let seg_end = self.writer.stream_position()?;
         let seg_payload_len = seg_end.saturating_sub(self.segment_data_offset);
 
@@ -310,31 +426,40 @@ impl<W: Write + Seek + Send> Muxer for MkvMuxer<W> {
     }
 }
 
-fn map_mkv_codec_id(codec: &media_core::CodecParameters) -> Result<&'static str> {
-    match &codec.codec_id {
-        CodecId::H264 => Ok("V_MPEG4/ISO/AVC"),
-        CodecId::H265 => Ok("V_MPEGH/ISO/HEVC"),
-        CodecId::Vp9 => Ok("V_VP9"),
-        CodecId::Av1 => Ok("V_AV1"),
-        CodecId::Aac => Ok("A_AAC"),
-        CodecId::Opus => Ok("A_OPUS"),
-        CodecId::Flac => Ok("A_FLAC"),
-        CodecId::Vorbis => Ok("A_VORBIS"),
-        CodecId::Alac => Ok("A_ALAC"),
-        CodecId::Mp3 => Ok("A_MPEG/L3"),
-        CodecId::Pcm => {
-            if codec.extra_data.first() == Some(&3) {
-                Ok("A_PCM/FLOAT/IEEE")
-            } else {
-                Ok("A_PCM/INT/LIT")
+fn map_codec_id(profile: EbmlProfile, codec: &media_core::CodecParameters) -> Result<&'static str> {
+    match profile {
+        EbmlProfile::Webm => match &codec.codec_id {
+            CodecId::Vp9 => Ok("V_VP9"),
+            CodecId::Av1 => Ok("V_AV1"),
+            CodecId::Opus => Ok("A_OPUS"),
+            CodecId::Vorbis => Ok("A_VORBIS"),
+            other => Err(MediaError::UnsupportedCodec(other.clone())),
+        },
+        EbmlProfile::Matroska => match &codec.codec_id {
+            CodecId::H264 => Ok("V_MPEG4/ISO/AVC"),
+            CodecId::H265 => Ok("V_MPEGH/ISO/HEVC"),
+            CodecId::Vp9 => Ok("V_VP9"),
+            CodecId::Av1 => Ok("V_AV1"),
+            CodecId::Aac => Ok("A_AAC"),
+            CodecId::Opus => Ok("A_OPUS"),
+            CodecId::Flac => Ok("A_FLAC"),
+            CodecId::Vorbis => Ok("A_VORBIS"),
+            CodecId::Alac => Ok("A_ALAC"),
+            CodecId::Mp3 => Ok("A_MPEG/L3"),
+            CodecId::Pcm => {
+                if codec.extra_data.first() == Some(&3) {
+                    Ok("A_PCM/FLOAT/IEEE")
+                } else {
+                    Ok("A_PCM/INT/LIT")
+                }
             }
-        }
-        other @ CodecId::Unknown(_) => Err(MediaError::UnsupportedCodec(other.clone())),
+            other @ CodecId::Unknown(_) => Err(MediaError::UnsupportedCodec(other.clone())),
+        },
     }
 }
 
-fn build_track_entry(track: &MkvMuxTrack) -> Result<Vec<u8>> {
-    let codec_str = map_mkv_codec_id(&track.stream.codec)?;
+fn build_track_entry(profile: EbmlProfile, track: &MkvMuxTrack) -> Result<Vec<u8>> {
+    let codec_str = map_codec_id(profile, &track.stream.codec)?;
     let track_type = match track.stream.media_type {
         MediaType::Video => 1_u64,
         MediaType::Audio => 2_u64,

@@ -460,3 +460,117 @@ fn export_session_writes_mkv_and_wav_export_session_roundtrips() {
     let (_, frame) = dec_wav.next_frame().expect("decode wav");
     assert!(matches!(frame, DecodedFrame::Audio(_)));
 }
+
+#[test]
+fn export_session_writes_webm_av1_opus_and_roundtrips() {
+    use media_core::CodecId;
+    use media_engine::CancellationToken;
+
+    let tmp_dir = std::env::temp_dir();
+    let webm_path = tmp_dir.join(format!("prism_test_export_{}.webm", std::process::id()));
+
+    let cfg = ExportConfig::new_webm(64, 64, 30, 1);
+    let v_tb = TimeBase::new(1, 30).unwrap();
+    let a_tb = TimeBase::new(1, 48_000).unwrap();
+
+    let mut session = ExportSession::create(&webm_path, cfg.clone()).expect("webm export session");
+    for i in 0..4_i64 {
+        let mut info = FrameInfo::new(v_tb);
+        info.pts = Some(i);
+        info.duration = Some(1);
+        session
+            .push_video(
+                &make_gradient_yuv420p(64, 64, u8::try_from(i * 25).unwrap_or(0), info),
+                None,
+            )
+            .expect("push webm video");
+
+        let mut a_info = FrameInfo::new(a_tb);
+        a_info.pts = Some(i * 960);
+        a_info.duration = Some(960);
+        let mut af = AudioFrame::allocate(
+            48_000,
+            ChannelLayout::Stereo,
+            SampleFormat::F32,
+            SampleLayout::Interleaved,
+            960,
+            a_info,
+        )
+        .unwrap();
+        if let Some(plane) = af.buffer.planes_mut().first_mut() {
+            for (idx, chunk) in plane.chunks_exact_mut(8).enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let sample = ((idx as f32) * 0.05).sin() * 0.25;
+                let bytes = sample.to_le_bytes();
+                chunk[..4].copy_from_slice(&bytes);
+                chunk[4..].copy_from_slice(&bytes);
+            }
+        }
+        session.push_audio(&af, None).expect("push webm audio");
+    }
+
+    let stats = session.finish(None).expect("finish webm");
+    assert_eq!(stats.video_packets, 4);
+    assert_eq!(stats.audio_packets, 4);
+
+    let mut dec = MediaSession::open_path_builtin(&webm_path).expect("open exported webm");
+    assert_eq!(dec.media_info().format_name, "webm");
+    assert!(
+        dec.media_info()
+            .streams
+            .iter()
+            .any(|s| s.codec.codec_id == CodecId::Av1)
+    );
+    assert!(
+        dec.media_info()
+            .streams
+            .iter()
+            .any(|s| s.codec.codec_id == CodecId::Opus)
+    );
+
+    let mut v_cnt = 0_usize;
+    let mut a_cnt = 0_usize;
+    while let Ok((_, frame)) = dec.next_frame() {
+        match frame {
+            DecodedFrame::Video(vf) => {
+                assert_eq!((vf.width, vf.height), (64, 64));
+                v_cnt += 1;
+            }
+            DecodedFrame::Audio(_) => a_cnt += 1,
+        }
+    }
+    assert_eq!(v_cnt, 4);
+    assert!(a_cnt >= 4);
+
+    if let Ok(out) = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=format_name:stream=codec_name",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(&webm_path)
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("webm"), "ffprobe output: {stdout}");
+        assert!(stdout.contains("av1"), "ffprobe output: {stdout}");
+        assert!(stdout.contains("opus"), "ffprobe output: {stdout}");
+    }
+
+    let _ = std::fs::remove_file(&webm_path);
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut cancel_buf = Cursor::new(Vec::new());
+    let mut cancel_sess = ExportSession::new(&mut cancel_buf, cfg).expect("cancel webm session");
+    let mut info = FrameInfo::new(v_tb);
+    info.pts = Some(0);
+    let err = cancel_sess
+        .push_video(&make_gradient_yuv420p(64, 64, 0, info), Some(&cancel))
+        .expect_err("cancelled webm export must fail");
+    assert!(matches!(err, media_core::MediaError::Cancelled));
+}

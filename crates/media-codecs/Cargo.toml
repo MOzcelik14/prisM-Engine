@@ -13,7 +13,9 @@ media-audio = { path = "../media-audio" }
 media-core = { path = "../media-core" }
 media-io = { path = "../media-io" }
 media-video = { path = "../media-video" }
+opus-pure = { version = "0.2.6", default-features = false }
 rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
 symphonia-bundle-mp3 = { version = "0.5.5", default-features = false, features = ["mp3"] }
 symphonia-codec-alac = { version = "0.5.5", default-features = false }
 symphonia-codec-vorbis = { version = "0.5.5", default-features = false }
