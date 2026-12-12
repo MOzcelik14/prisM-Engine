@@ -79,7 +79,7 @@ impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
 }
 
 enum SessionVideoEncoder {
-    H264(H264Encoder),
+    H264(Box<H264Encoder>),
     Av1(Box<Av1Encoder>),
 }
 
@@ -235,7 +235,12 @@ impl<W: Write + Seek + Send> ExportSession<W> {
                     ExportContainer::Mkv => SessionMuxer::Mkv(MkvMuxer::new(writer)),
                     ExportContainer::Webm => unreachable!(),
                 };
-                (SessionVideoEncoder::H264(v_enc), v_params, a_enc, mux)
+                (
+                    SessionVideoEncoder::H264(Box::new(v_enc)),
+                    v_params,
+                    a_enc,
+                    mux,
+                )
             }
             ExportContainer::Webm => {
                 let mut av1_cfg = Av1EncoderConfig::new(

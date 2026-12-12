@@ -574,3 +574,66 @@ fn export_session_writes_webm_av1_opus_and_roundtrips() {
         .expect_err("cancelled webm export must fail");
     assert!(matches!(err, media_core::MediaError::Cancelled));
 }
+
+#[test]
+fn h264_encoder_p_frame_compression_and_roundtrip() {
+    use media_codecs::h264::H264Decoder;
+    use media_codecs::{Decoder, Encoder, H264Encoder, H264EncoderConfig};
+    use media_core::PacketFlags;
+
+    let mut cfg = H264EncoderConfig::new(64, 64);
+    cfg.qp = 26;
+    cfg.keyframe_interval = 30;
+    let mut enc = H264Encoder::new(cfg).expect("h264 encoder");
+    let params = enc.codec_parameters(30, 1);
+    let mut dec = H264Decoder::new(&params).expect("h264 decoder");
+
+    let tb = TimeBase::new(1, 30).unwrap();
+    let mut src_frames = Vec::new();
+    let mut packets = Vec::new();
+
+    for i in 0..6_i64 {
+        let mut info = FrameInfo::new(tb);
+        info.pts = Some(i);
+        info.duration = Some(1);
+        let bias = match i {
+            0 | 1 => 10_u8,
+            2 | 3 => 14_u8,
+            _ => 80_u8,
+        };
+        let vf = make_gradient_yuv420p(64, 64, bias, info);
+        enc.send_frame(&DecodedFrame::Video(vf.clone()))
+            .expect("send frame");
+        let pkt = enc.receive_packet().expect("receive packet");
+        src_frames.push(vf);
+        packets.push(pkt);
+    }
+
+    assert!(packets[0].flags.contains(PacketFlags::KEYFRAME));
+    assert!(!packets[1].flags.contains(PacketFlags::KEYFRAME));
+    assert!(
+        packets[1].data.len() * 4 < packets[0].data.len(),
+        "expected P-skip frame ({} B) to be <25% of IDR ({} B)",
+        packets[1].data.len(),
+        packets[0].data.len()
+    );
+
+    for (idx, pkt) in packets.iter().enumerate() {
+        dec.send_packet(pkt).expect("decode p-slice packet");
+        let DecodedFrame::Video(decoded) = dec.receive_frame().expect("receive decoded frame")
+        else {
+            panic!("expected video frame");
+        };
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        let orig_y = src_frames[idx].buffer.planes()[0].data();
+        let dec_y = decoded.buffer.planes()[0].data();
+        let sad: u64 = orig_y
+            .iter()
+            .zip(dec_y.iter())
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let mad = sad as f64 / orig_y.len() as f64;
+        assert!(mad < 8.0, "frame {idx} MAD too high: {mad:.2}");
+    }
+}

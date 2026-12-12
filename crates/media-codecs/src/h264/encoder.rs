@@ -17,6 +17,7 @@ use crate::encoder::Encoder;
 use crate::h264::cavlc_tables::{
     encode_coeff_token_exact, encode_run_before_exact, encode_total_zeros_exact,
 };
+use crate::h264::macroblock::MacroblockContext;
 use crate::h264::transform::{
     dequant_4x4, dequant_chroma_dc_scaled, dequant_luma_dc_scaled, hadamard_2x2, hadamard_4x4,
     idct_4x4,
@@ -33,6 +34,12 @@ const QUANT_MF_4X4: [[i32; 3]; 6] = [
     [9362, 3647, 5825],
     [8192, 3355, 5243],
     [7282, 2893, 4559],
+];
+
+/// ITU-T H.264 Table 9-4: `me(v)` mapping for Inter `coded_block_pattern`.
+const INTER_CBP_MAP: [u8; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
+    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
 /// Configuration for [`H264Encoder`].
@@ -73,6 +80,11 @@ pub struct H264Encoder {
     recon_y: Vec<u8>,
     recon_u: Vec<u8>,
     recon_v: Vec<u8>,
+    ref_y: Vec<u8>,
+    ref_u: Vec<u8>,
+    ref_v: Vec<u8>,
+    has_ref: bool,
+    mb_ctx: MacroblockContext,
 }
 
 impl H264Encoder {
@@ -111,6 +123,11 @@ impl H264Encoder {
             recon_y: vec![128; y_len],
             recon_u: vec![128; c_len],
             recon_v: vec![128; c_len],
+            ref_y: vec![128; y_len],
+            ref_u: vec![128; c_len],
+            ref_v: vec![128; c_len],
+            has_ref: false,
+            mb_ctx: MacroblockContext::new(mb_w, mb_h, i32::from(qp)),
         })
     }
 
@@ -157,18 +174,26 @@ impl H264Encoder {
         }
 
         let is_idr = (self.frame_num % self.config.keyframe_interval) == 0;
+        if is_idr {
+            self.has_ref = false;
+        }
+        let use_p_slice = !is_idr && self.config.qp > 0 && self.has_ref;
         let frame_num_mod = if is_idr { 0 } else { self.frame_num & 0x0F };
 
         let mut bw = BitWriter::new();
-        // Slice header (Baseline, pic_order_cnt_type == 2, I-slice)
+        // Slice header (Baseline, pic_order_cnt_type == 2)
         bw.write_ue(0); // first_mb_in_slice
-        bw.write_ue(7); // slice_type = 7 (all-I slice)
+        bw.write_ue(if use_p_slice { 5 } else { 7 }); // slice_type = 5 (all-P) or 7 (all-I)
         bw.write_ue(0); // pic_parameter_set_id
         bw.write_bits(frame_num_mod, 4); // frame_num (log2_max_frame_num_minus4 = 0 -> 4 bits)
         if is_idr {
             bw.write_ue(self.idr_pic_id & 0xFFFF);
         }
         // pic_order_cnt_type == 2 -> no POC syntax elements in slice header
+        if use_p_slice {
+            bw.write_bit(false); // num_ref_idx_active_override_flag
+            bw.write_bit(false); // ref_pic_list_modification_flag_l0
+        }
         if is_idr {
             bw.write_bit(false); // no_output_of_prior_pics_flag
             bw.write_bit(false); // long_term_reference_flag
@@ -181,8 +206,18 @@ impl H264Encoder {
 
         if self.config.qp == 0 {
             self.encode_ipcm_macroblocks(&mut bw, vf)?;
+        } else if use_p_slice {
+            self.encode_p_macroblocks(&mut bw, vf)?;
+            std::mem::swap(&mut self.ref_y, &mut self.recon_y);
+            std::mem::swap(&mut self.ref_u, &mut self.recon_u);
+            std::mem::swap(&mut self.ref_v, &mut self.recon_v);
+            self.has_ref = true;
         } else {
             self.encode_i16x16_macroblocks(&mut bw, vf)?;
+            std::mem::swap(&mut self.ref_y, &mut self.recon_y);
+            std::mem::swap(&mut self.ref_u, &mut self.recon_u);
+            std::mem::swap(&mut self.ref_v, &mut self.recon_v);
+            self.has_ref = true;
         }
 
         bw.write_rbsp_trailing_bits();
@@ -274,8 +309,6 @@ impl H264Encoder {
 
         let qp = self.config.qp;
         let chroma_qp = chroma_qp_from_luma(qp);
-        let y_stride_r = self.mb_w * 16;
-        let c_stride_r = self.mb_w * 8;
 
         let mb_count = self.mb_w * self.mb_h;
         let mut nz_luma = vec![[0_u8; 16]; mb_count];
@@ -284,86 +317,390 @@ impl H264Encoder {
 
         for mb_y in 0..self.mb_h {
             for mb_x in 0..self.mb_w {
-                let mb_idx = mb_y * self.mb_w + mb_x;
-                let pred_y = dc_pred_16x16(&self.recon_y, y_stride_r, mb_x, mb_y);
-                let pred_u = dc_pred_8x8(&self.recon_u, c_stride_r, mb_x, mb_y);
-                let pred_v = dc_pred_8x8(&self.recon_v, c_stride_r, mb_x, mb_y);
+                self.encode_single_i16x16_mb(
+                    bw,
+                    y_p.data(),
+                    y_p.stride(),
+                    u_p.data(),
+                    u_p.stride(),
+                    v_p.data(),
+                    v_p.stride(),
+                    w,
+                    h,
+                    cw,
+                    ch,
+                    mb_x,
+                    mb_y,
+                    qp,
+                    chroma_qp,
+                    0,
+                    &mut nz_luma,
+                    &mut nz_cb,
+                    &mut nz_cr,
+                )?;
+            }
+        }
+        Ok(())
+    }
 
-                let (luma_dc, luma_ac, cbp_luma) = encode_luma_16x16_blocks(
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
+    fn encode_single_i16x16_mb(
+        &mut self,
+        bw: &mut BitWriter,
+        y_data: &[u8],
+        y_stride: usize,
+        u_data: &[u8],
+        u_stride: usize,
+        v_data: &[u8],
+        v_stride: usize,
+        w: usize,
+        h: usize,
+        cw: usize,
+        ch: usize,
+        mb_x: usize,
+        mb_y: usize,
+        qp: u8,
+        chroma_qp: u8,
+        mb_type_offset: u32,
+        nz_luma: &mut [[u8; 16]],
+        nz_cb: &mut [[u8; 4]],
+        nz_cr: &mut [[u8; 4]],
+    ) -> Result<()> {
+        let mb_idx = mb_y * self.mb_w + mb_x;
+        let y_stride_r = self.mb_w * 16;
+        let c_stride_r = self.mb_w * 8;
+        let pred_y = dc_pred_16x16(&self.recon_y, y_stride_r, mb_x, mb_y);
+        let pred_u = dc_pred_8x8(&self.recon_u, c_stride_r, mb_x, mb_y);
+        let pred_v = dc_pred_8x8(&self.recon_v, c_stride_r, mb_x, mb_y);
+
+        let (luma_dc, luma_ac, cbp_luma) = encode_luma_16x16_blocks(
+            y_data,
+            y_stride,
+            w,
+            h,
+            mb_x,
+            mb_y,
+            pred_y,
+            qp,
+            &mut self.recon_y,
+            y_stride_r,
+        );
+        let (u_dc, u_ac, has_u_dc, has_u_ac) = encode_chroma_8x8_blocks(
+            u_data,
+            u_stride,
+            cw,
+            ch,
+            mb_x,
+            mb_y,
+            pred_u,
+            chroma_qp,
+            &mut self.recon_u,
+            c_stride_r,
+        );
+        let (v_dc, v_ac, has_v_dc, has_v_ac) = encode_chroma_8x8_blocks(
+            v_data,
+            v_stride,
+            cw,
+            ch,
+            mb_x,
+            mb_y,
+            pred_v,
+            chroma_qp,
+            &mut self.recon_v,
+            c_stride_r,
+        );
+
+        let cbp_chroma: u32 = if has_u_ac || has_v_ac {
+            2
+        } else {
+            u32::from(has_u_dc || has_v_dc)
+        };
+        let mb_type = mb_type_offset + 1 + 2 + 4 * cbp_chroma + if cbp_luma { 12 } else { 0 };
+        bw.write_ue(mb_type);
+        bw.write_se(0); // mb_qp_delta
+        bw.write_ue(0); // intra_chroma_pred_mode = DC (0)
+
+        let nc_dc = compute_nc(nz_luma, self.mb_w, mb_x, mb_y, 0);
+        encode_cavlc_block(bw, &luma_dc, 16, nc_dc)?;
+
+        if cbp_luma {
+            for blk in 0..16 {
+                let nc = compute_nc(nz_luma, self.mb_w, mb_x, mb_y, blk);
+                let nnz = encode_cavlc_block(bw, &luma_ac[blk], 15, nc)?;
+                nz_luma[mb_idx][blk] = nnz;
+            }
+        }
+
+        if cbp_chroma >= 1 {
+            encode_cavlc_block(bw, &u_dc, 4, -1)?;
+            encode_cavlc_block(bw, &v_dc, 4, -1)?;
+        }
+        if cbp_chroma == 2 {
+            for blk in 0..4 {
+                let nc = compute_nc_chroma(nz_cb, self.mb_w, mb_x, mb_y, blk);
+                nz_cb[mb_idx][blk] = encode_cavlc_block(bw, &u_ac[blk], 15, nc)?;
+            }
+            for blk in 0..4 {
+                let nc = compute_nc_chroma(nz_cr, self.mb_w, mb_x, mb_y, blk);
+                nz_cr[mb_idx][blk] = encode_cavlc_block(bw, &v_ac[blk], 15, nc)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::similar_names, clippy::too_many_lines)]
+    fn encode_p_macroblocks(&mut self, bw: &mut BitWriter, vf: &VideoFrame) -> Result<()> {
+        let planes = vf.buffer.planes();
+        if planes.len() < 3 {
+            return Err(MediaError::InvalidData(
+                "Yuv420p frame missing planes".to_owned(),
+            ));
+        }
+        let y_p = &planes[0];
+        let u_p = &planes[1];
+        let v_p = &planes[2];
+        let w = self.config.width as usize;
+        let h = self.config.height as usize;
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+
+        let qp = self.config.qp;
+        let chroma_qp = chroma_qp_from_luma(qp);
+        let y_stride_r = self.mb_w * 16;
+        let c_stride_r = self.mb_w * 8;
+        let mb_count = self.mb_w * self.mb_h;
+
+        self.mb_ctx.prepare(self.mb_w, self.mb_h, i32::from(qp));
+        let mut nz_luma = vec![[0_u8; 16]; mb_count];
+        let mut nz_cb = vec![[0_u8; 4]; mb_count];
+        let mut nz_cr = vec![[0_u8; 4]; mb_count];
+        let mut skip_run: u32 = 0;
+
+        let max_skip_diff = (u32::from(qp) / 4).max(1);
+        let max_skip_sad = u32::from(qp) * 12;
+
+        for mb_y in 0..self.mb_h {
+            for mb_x in 0..self.mb_w {
+                let mb_idx = mb_y * self.mb_w + mb_x;
+                let (skip_mvx, skip_mvy) = self.mb_ctx.predict_mv_pskip(mb_x, mb_y);
+
+                // P_Skip check (only when predicted MV is even-integer-pel so chroma aligns cleanly)
+                if skip_mvx % 8 == 0 && skip_mvy % 8 == 0 {
+                    let sdx = (skip_mvx / 4) as isize;
+                    let sdy = (skip_mvy / 4) as isize;
+                    let (skip_sad, skip_max) = sad_and_max_luma_16x16(
+                        y_p.data(),
+                        y_p.stride(),
+                        w,
+                        h,
+                        &self.ref_y,
+                        y_stride_r,
+                        mb_x,
+                        mb_y,
+                        sdx,
+                        sdy,
+                    );
+                    if skip_max <= max_skip_diff && skip_sad <= max_skip_sad {
+                        copy_ref_mb_to_recon(
+                            &self.ref_y,
+                            &self.ref_u,
+                            &self.ref_v,
+                            &mut self.recon_y,
+                            &mut self.recon_u,
+                            &mut self.recon_v,
+                            y_stride_r,
+                            c_stride_r,
+                            self.mb_w,
+                            self.mb_h,
+                            mb_x,
+                            mb_y,
+                            sdx,
+                            sdy,
+                        );
+                        self.mb_ctx
+                            .set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (skip_mvx, skip_mvy), 0);
+                        self.mb_ctx.mb_is_intra[mb_idx] = false;
+                        skip_run += 1;
+                        continue;
+                    }
+                }
+
+                bw.write_ue(skip_run);
+                skip_run = 0;
+
+                // Motion estimation over even integer-pel offsets in [-8..=8]
+                let mut best_dx = 0_isize;
+                let mut best_dy = 0_isize;
+                let (mut best_sad, _) = sad_and_max_luma_16x16(
                     y_p.data(),
                     y_p.stride(),
                     w,
                     h,
-                    mb_x,
-                    mb_y,
-                    pred_y,
-                    qp,
-                    &mut self.recon_y,
+                    &self.ref_y,
                     y_stride_r,
-                );
-                let (u_dc, u_ac, has_u_dc, has_u_ac) = encode_chroma_8x8_blocks(
-                    u_p.data(),
-                    u_p.stride(),
-                    cw,
-                    ch,
                     mb_x,
                     mb_y,
-                    pred_u,
-                    chroma_qp,
-                    &mut self.recon_u,
-                    c_stride_r,
+                    0,
+                    0,
                 );
-                let (v_dc, v_ac, has_v_dc, has_v_ac) = encode_chroma_8x8_blocks(
-                    v_p.data(),
-                    v_p.stride(),
-                    cw,
-                    ch,
-                    mb_x,
-                    mb_y,
-                    pred_v,
-                    chroma_qp,
-                    &mut self.recon_v,
-                    c_stride_r,
-                );
+                if best_sad > 0 {
+                    'me_search: for dy in [-8_isize, -6, -4, -2, 0, 2, 4, 6, 8] {
+                        for dx in [-8_isize, -6, -4, -2, 0, 2, 4, 6, 8] {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let (sad, _) = sad_and_max_luma_16x16(
+                                y_p.data(),
+                                y_p.stride(),
+                                w,
+                                h,
+                                &self.ref_y,
+                                y_stride_r,
+                                mb_x,
+                                mb_y,
+                                dx,
+                                dy,
+                            );
+                            if sad < best_sad {
+                                best_sad = sad;
+                                best_dx = dx;
+                                best_dy = dy;
+                                if best_sad == 0 {
+                                    break 'me_search;
+                                }
+                            }
+                        }
+                    }
+                }
 
-                let cbp_chroma: u32 = if has_u_ac || has_v_ac {
-                    2
+                let dc_y = dc_pred_16x16(&self.recon_y, y_stride_r, mb_x, mb_y);
+                let intra_sad = sad_luma_dc_16x16(y_p.data(), y_p.stride(), w, h, mb_x, mb_y, dc_y);
+
+                if best_sad <= intra_sad.saturating_add(32) {
+                    // Encode P_L0_16x16 (mb_type = 0)
+                    bw.write_ue(0);
+                    let mv_x = i32::try_from(best_dx * 4).unwrap_or(0);
+                    let mv_y = i32::try_from(best_dy * 4).unwrap_or(0);
+                    let (mvp_x, mvp_y) = self.mb_ctx.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, 0);
+                    bw.write_se(mv_x - mvp_x);
+                    bw.write_se(mv_y - mvp_y);
+                    self.mb_ctx
+                        .set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (mv_x, mv_y), 0);
+                    self.mb_ctx.mb_is_intra[mb_idx] = false;
+
+                    copy_ref_mb_to_recon(
+                        &self.ref_y,
+                        &self.ref_u,
+                        &self.ref_v,
+                        &mut self.recon_y,
+                        &mut self.recon_u,
+                        &mut self.recon_v,
+                        y_stride_r,
+                        c_stride_r,
+                        self.mb_w,
+                        self.mb_h,
+                        mb_x,
+                        mb_y,
+                        best_dx,
+                        best_dy,
+                    );
+
+                    let (luma_blocks, cbp_luma) = encode_inter_luma_blocks(
+                        y_p.data(),
+                        y_p.stride(),
+                        w,
+                        h,
+                        mb_x,
+                        mb_y,
+                        qp,
+                        &mut self.recon_y,
+                        y_stride_r,
+                    );
+                    let (u_dc, u_ac, has_u_dc, has_u_ac) = encode_inter_chroma_blocks(
+                        u_p.data(),
+                        u_p.stride(),
+                        cw,
+                        ch,
+                        mb_x,
+                        mb_y,
+                        chroma_qp,
+                        &mut self.recon_u,
+                        c_stride_r,
+                    );
+                    let (v_dc, v_ac, has_v_dc, has_v_ac) = encode_inter_chroma_blocks(
+                        v_p.data(),
+                        v_p.stride(),
+                        cw,
+                        ch,
+                        mb_x,
+                        mb_y,
+                        chroma_qp,
+                        &mut self.recon_v,
+                        c_stride_r,
+                    );
+                    let cbp_chroma: u8 = if has_u_ac || has_v_ac {
+                        2
+                    } else {
+                        u8::from(has_u_dc || has_v_dc)
+                    };
+                    let cbp = (cbp_chroma << 4) | cbp_luma;
+                    let cbp_code = INTER_CBP_MAP.iter().position(|&v| v == cbp).unwrap_or(0);
+                    bw.write_ue(u32::try_from(cbp_code).unwrap_or(0));
+
+                    if cbp != 0 {
+                        bw.write_se(0); // mb_qp_delta
+                        for (blk, coeffs) in luma_blocks.iter().enumerate() {
+                            let i8x8 = blk / 4;
+                            if (cbp_luma & (1 << i8x8)) == 0 {
+                                continue;
+                            }
+                            let nc = compute_nc(&nz_luma, self.mb_w, mb_x, mb_y, blk);
+                            nz_luma[mb_idx][blk] = encode_cavlc_block(bw, coeffs, 16, nc)?;
+                        }
+                        if cbp_chroma >= 1 {
+                            encode_cavlc_block(bw, &u_dc, 4, -1)?;
+                            encode_cavlc_block(bw, &v_dc, 4, -1)?;
+                        }
+                        if cbp_chroma == 2 {
+                            for blk in 0..4 {
+                                let nc = compute_nc_chroma(&nz_cb, self.mb_w, mb_x, mb_y, blk);
+                                nz_cb[mb_idx][blk] = encode_cavlc_block(bw, &u_ac[blk], 15, nc)?;
+                            }
+                            for blk in 0..4 {
+                                let nc = compute_nc_chroma(&nz_cr, self.mb_w, mb_x, mb_y, blk);
+                                nz_cr[mb_idx][blk] = encode_cavlc_block(bw, &v_ac[blk], 15, nc)?;
+                            }
+                        }
+                    }
                 } else {
-                    u32::from(has_u_dc || has_v_dc)
-                };
-                // I_16x16_2_cbp_luma: mb_type = 1 + pred_mode(2) + 4*cbp_chroma + 12*(cbp_luma>0)
-                let mb_type = 1 + 2 + 4 * cbp_chroma + if cbp_luma { 12 } else { 0 };
-                bw.write_ue(mb_type);
-                bw.write_se(0); // mb_qp_delta
-                bw.write_ue(0); // intra_chroma_pred_mode = DC (0)
-
-                // Luma DC 4x4 (nC computed from top/left luma block 0)
-                let nc_dc = compute_nc(&nz_luma, self.mb_w, mb_x, mb_y, 0);
-                encode_cavlc_block(bw, &luma_dc, 16, nc_dc)?;
-
-                if cbp_luma {
-                    for blk in 0..16 {
-                        let nc = compute_nc(&nz_luma, self.mb_w, mb_x, mb_y, blk);
-                        let nnz = encode_cavlc_block(bw, &luma_ac[blk], 15, nc)?;
-                        nz_luma[mb_idx][blk] = nnz;
-                    }
-                }
-
-                if cbp_chroma >= 1 {
-                    encode_cavlc_block(bw, &u_dc, 4, -1)?;
-                    encode_cavlc_block(bw, &v_dc, 4, -1)?;
-                }
-                if cbp_chroma == 2 {
-                    for blk in 0..4 {
-                        let nc = compute_nc_chroma(&nz_cb, self.mb_w, mb_x, mb_y, blk);
-                        nz_cb[mb_idx][blk] = encode_cavlc_block(bw, &u_ac[blk], 15, nc)?;
-                    }
-                    for blk in 0..4 {
-                        let nc = compute_nc_chroma(&nz_cr, self.mb_w, mb_x, mb_y, blk);
-                        nz_cr[mb_idx][blk] = encode_cavlc_block(bw, &v_ac[blk], 15, nc)?;
-                    }
+                    self.mb_ctx.set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (0, 0), -1);
+                    self.mb_ctx.mb_is_intra[mb_idx] = true;
+                    self.encode_single_i16x16_mb(
+                        bw,
+                        y_p.data(),
+                        y_p.stride(),
+                        u_p.data(),
+                        u_p.stride(),
+                        v_p.data(),
+                        v_p.stride(),
+                        w,
+                        h,
+                        cw,
+                        ch,
+                        mb_x,
+                        mb_y,
+                        qp,
+                        chroma_qp,
+                        5,
+                        &mut nz_luma,
+                        &mut nz_cb,
+                        &mut nz_cr,
+                    )?;
                 }
             }
+        }
+        if skip_run > 0 {
+            bw.write_ue(skip_run);
         }
         Ok(())
     }
@@ -995,4 +1332,267 @@ fn encode_level_vlc(level_code: u32, suffix_length: u8) -> (u32, u32, u8) {
     } else {
         (15, level_code - prefix_limit, 12)
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+fn sad_and_max_luma_16x16(
+    src_y: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    ref_y: &[u8],
+    ref_stride: usize,
+    mb_x: usize,
+    mb_y: usize,
+    dx: isize,
+    dy: isize,
+) -> (u32, u32) {
+    let ref_w = ref_stride as isize;
+    let ref_h = (ref_y.len() / ref_stride.max(1)) as isize;
+    let base_x = (mb_x * 16) as isize;
+    let base_y = (mb_y * 16) as isize;
+    let mut sad = 0_u32;
+    let mut max_diff = 0_u32;
+    for r in 0..16_usize {
+        let sy = (mb_y * 16 + r).min(h - 1);
+        let ry = (base_y + r as isize + dy).clamp(0, ref_h - 1) as usize;
+        let src_row = &src_y[sy * src_stride..];
+        let ref_row = &ref_y[ry * ref_stride..];
+        for c in 0..16_usize {
+            let sx = (mb_x * 16 + c).min(w - 1);
+            let rx = (base_x + c as isize + dx).clamp(0, ref_w - 1) as usize;
+            let diff = src_row[sx].abs_diff(ref_row[rx]);
+            sad += u32::from(diff);
+            max_diff = max_diff.max(u32::from(diff));
+        }
+    }
+    (sad, max_diff)
+}
+
+fn sad_luma_dc_16x16(
+    src_y: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mb_x: usize,
+    mb_y: usize,
+    dc: u8,
+) -> u32 {
+    let mut sad = 0_u32;
+    for r in 0..16_usize {
+        let sy = (mb_y * 16 + r).min(h - 1);
+        let src_row = &src_y[sy * src_stride..];
+        for c in 0..16_usize {
+            let sx = (mb_x * 16 + c).min(w - 1);
+            sad += u32::from(src_row[sx].abs_diff(dc));
+        }
+    }
+    sad
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::similar_names
+)]
+fn copy_ref_mb_to_recon(
+    ref_y: &[u8],
+    ref_u: &[u8],
+    ref_v: &[u8],
+    recon_y: &mut [u8],
+    recon_u: &mut [u8],
+    recon_v: &mut [u8],
+    y_stride: usize,
+    c_stride: usize,
+    mb_w: usize,
+    mb_h: usize,
+    mb_x: usize,
+    mb_y: usize,
+    dx: isize,
+    dy: isize,
+) {
+    let y_w = (mb_w * 16) as isize;
+    let y_h = (mb_h * 16) as isize;
+    let base_yx = (mb_x * 16) as isize;
+    let base_yy = (mb_y * 16) as isize;
+    for r in 0..16_usize {
+        let dst_y = mb_y * 16 + r;
+        let ry = (base_yy + r as isize + dy).clamp(0, y_h - 1) as usize;
+        for c in 0..16_usize {
+            let dst_x = mb_x * 16 + c;
+            let rx = (base_yx + c as isize + dx).clamp(0, y_w - 1) as usize;
+            recon_y[dst_y * y_stride + dst_x] = ref_y[ry * y_stride + rx];
+        }
+    }
+
+    let c_w = (mb_w * 8) as isize;
+    let c_h = (mb_h * 8) as isize;
+    let cdx = dx / 2;
+    let cdy = dy / 2;
+    let base_cx = (mb_x * 8) as isize;
+    let base_cy = (mb_y * 8) as isize;
+    for r in 0..8_usize {
+        let dst_y = mb_y * 8 + r;
+        let ry = (base_cy + r as isize + cdy).clamp(0, c_h - 1) as usize;
+        for c in 0..8_usize {
+            let dst_x = mb_x * 8 + c;
+            let rx = (base_cx + c as isize + cdx).clamp(0, c_w - 1) as usize;
+            recon_u[dst_y * c_stride + dst_x] = ref_u[ry * c_stride + rx];
+            recon_v[dst_y * c_stride + dst_x] = ref_v[ry * c_stride + rx];
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::similar_names
+)]
+fn encode_inter_luma_blocks(
+    src_y: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+    recon_y: &mut [u8],
+    recon_stride: usize,
+) -> ([[i32; 16]; 16], u8) {
+    let mut out_blocks = [[0_i32; 16]; 16];
+    let mut cbp_luma = 0_u8;
+
+    for (blk, out_blk) in out_blocks.iter_mut().enumerate() {
+        let bx = ((blk / 4) % 2) * 8 + (blk % 2) * 4;
+        let by = (blk / 8) * 8 + ((blk / 2) % 2) * 4;
+
+        let mut res = [0_i32; 16];
+        for r in 0..4 {
+            let sy = (mb_y * 16 + by + r).min(h - 1);
+            let ry = mb_y * 16 + by + r;
+            for c in 0..4 {
+                let sx = (mb_x * 16 + bx + c).min(w - 1);
+                let rx = mb_x * 16 + bx + c;
+                res[r * 4 + c] = i32::from(src_y[sy * src_stride + sx])
+                    - i32::from(recon_y[ry * recon_stride + rx]);
+            }
+        }
+
+        let dct = fdct_4x4(&res);
+        let q = quant_4x4(&dct, qp, false);
+        let mut any_nz = false;
+        for i in 0..16 {
+            let v = q[ZIGZAG_4X4[i]];
+            out_blk[i] = v;
+            if v != 0 {
+                any_nz = true;
+            }
+        }
+        if any_nz {
+            cbp_luma |= 1 << (blk / 4);
+            let mut dq = q;
+            dequant_4x4(&mut dq, qp, false);
+            let mut idct = [0_i32; 16];
+            idct_4x4(&dq, &mut idct);
+            for r in 0..4 {
+                let ry = mb_y * 16 + by + r;
+                for c in 0..4 {
+                    let rx = mb_x * 16 + bx + c;
+                    let idx = ry * recon_stride + rx;
+                    recon_y[idx] = (i32::from(recon_y[idx]) + idct[r * 4 + c]).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+
+    (out_blocks, cbp_luma)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::similar_names
+)]
+fn encode_inter_chroma_blocks(
+    src_c: &[u8],
+    src_stride: usize,
+    cw: usize,
+    ch: usize,
+    mb_x: usize,
+    mb_y: usize,
+    chroma_qp: u8,
+    recon_c: &mut [u8],
+    recon_stride: usize,
+) -> ([i32; 4], [[i32; 16]; 4], bool, bool) {
+    let mut dc_in = [0_i32; 4];
+    let mut ac_q = [[0_i32; 16]; 4];
+    let mut ac_scan = [[0_i32; 16]; 4];
+    let mut has_ac = false;
+
+    for blk in 0..4 {
+        let cx = (blk % 2) * 4;
+        let cy = (blk / 2) * 4;
+        let mut res = [0_i32; 16];
+        for r in 0..4 {
+            let sy = (mb_y * 8 + cy + r).min(ch - 1);
+            let ry = mb_y * 8 + cy + r;
+            for c in 0..4 {
+                let sx = (mb_x * 8 + cx + c).min(cw - 1);
+                let rx = mb_x * 8 + cx + c;
+                res[r * 4 + c] = i32::from(src_c[sy * src_stride + sx])
+                    - i32::from(recon_c[ry * recon_stride + rx]);
+            }
+        }
+        let dct = fdct_4x4(&res);
+        dc_in[blk] = dct[0];
+        let q = quant_4x4(&dct, chroma_qp, true);
+        ac_q[blk] = q;
+        for i in 0..15 {
+            let v = q[ZIGZAG_4X4[i + 1]];
+            ac_scan[blk][i] = v;
+            if v != 0 {
+                has_ac = true;
+            }
+        }
+    }
+
+    let dc_h = [
+        dc_in[0] + dc_in[1] + dc_in[2] + dc_in[3],
+        dc_in[0] - dc_in[1] + dc_in[2] - dc_in[3],
+        dc_in[0] + dc_in[1] - dc_in[2] - dc_in[3],
+        dc_in[0] - dc_in[1] - dc_in[2] + dc_in[3],
+    ];
+    let dc_q = quant_2x2_dc(&dc_h, chroma_qp);
+    let has_dc = dc_q.iter().any(|&v| v != 0);
+
+    if has_dc || has_ac {
+        let mut dc_rec = hadamard_2x2(&dc_q);
+        dequant_chroma_dc_scaled(&mut dc_rec, chroma_qp, 16);
+        for blk in 0..4 {
+            let cx = (blk % 2) * 4;
+            let cy = (blk / 2) * 4;
+            let mut dq = if has_ac { ac_q[blk] } else { [0_i32; 16] };
+            dequant_4x4(&mut dq, chroma_qp, true);
+            dq[0] = dc_rec[blk];
+            let mut idct = [0_i32; 16];
+            idct_4x4(&dq, &mut idct);
+            for r in 0..4 {
+                let ry = mb_y * 8 + cy + r;
+                for c in 0..4 {
+                    let rx = mb_x * 8 + cx + c;
+                    let idx = ry * recon_stride + rx;
+                    recon_c[idx] = (i32::from(recon_c[idx]) + idct[r * 4 + c]).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+
+    (dc_q, ac_scan, has_dc, has_ac)
 }
