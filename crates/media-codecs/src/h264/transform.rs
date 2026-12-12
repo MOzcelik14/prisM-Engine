@@ -26,12 +26,14 @@ const fn scale_coeff_with_pivot(val: i32, level_scale: i32, qp_per: usize, pivot
 ///
 /// If `skip_dc` is `true` (used for `I_16x16` luma AC blocks where DC was
 /// scaled separately via Hadamard), `coeffs[0]` is left untouched.
+#[inline]
 pub fn dequant_4x4(coeffs: &mut [i32; 16], qp: u8, skip_dc: bool) {
     dequant_4x4_scaled(coeffs, qp, skip_dc, &[16; 16]);
 }
 
 /// Performs inverse quantization on a 4x4 residual coefficient block using a raster-order
 /// `weight_scale` matrix (ITU-T H.264 §8.5.9 / §8.5.12.1).
+#[inline]
 pub fn dequant_4x4_scaled(coeffs: &mut [i32; 16], qp: u8, skip_dc: bool, weight_scale: &[u8; 16]) {
     let qp_clamped = qp.min(51);
     let qp_per = usize::from(qp_clamped / 6);
@@ -95,7 +97,12 @@ pub fn dequant_chroma_dc_scaled(dc: &mut [i32; 4], qp: u8, weight_scale_dc: u8) 
 ///
 /// Input `coeffs` is in row-major order; `out` receives the spatial residual
 /// values normalized by `(val + 32) >> 6`.
+#[inline]
 pub fn idct_4x4(coeffs: &[i32; 16], out: &mut [i32; 16]) {
+    if coeffs[1..].iter().all(|&c| c == 0) {
+        out.fill((coeffs[0] + 32) >> 6);
+        return;
+    }
     let mut tmp = [0_i32; 16];
 
     // Horizontal 1D inverse transform
