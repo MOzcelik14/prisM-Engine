@@ -24,8 +24,9 @@ pub use export::{
     WavExportSession,
 };
 pub use remux::{
-    RemuxStats, remux_path_to_mkv, remux_path_to_mp4, remux_path_to_wav, remux_to_mkv,
-    remux_to_mp4, remux_to_wav,
+    RemuxContainer, RemuxOptions, RemuxStats, remux_path_to_mkv, remux_path_to_mp4,
+    remux_path_to_ogg, remux_path_to_wav, remux_path_to_webm, remux_path_with_options,
+    remux_to_mkv, remux_to_mp4, remux_to_ogg, remux_to_wav, remux_to_webm, remux_with_options,
 };
 pub use session::MediaSession;
 pub use sync::{PlaybackController, SyncConfig, VideoStep};
