@@ -4,12 +4,18 @@
 //! [`media_video`], and [`media_audio`] into a reusable [`MediaSession`] with
 //! frame-accurate seeking and cooperative cancellation.
 
+pub mod analysis;
 pub mod cancel;
 pub mod clock;
 pub mod export;
 pub mod remux;
 pub mod session;
 pub mod sync;
+
+pub use analysis::{
+    MAX_THUMBNAIL_DIM, ThumbnailConfig, ThumbnailFrame, ThumbnailSeekMode, WaveformConfig,
+    WaveformData, WaveformPeak,
+};
 
 pub use cancel::CancellationToken;
 pub use clock::{ClockSource, MediaClock, PlaybackState};
