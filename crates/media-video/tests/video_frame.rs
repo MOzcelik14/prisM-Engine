@@ -148,6 +148,7 @@ fn scale_yuv420p_and_rgba8_nearest_bilinear_bicubic() {
         ScaleAlgorithm::Nearest,
         ScaleAlgorithm::Bilinear,
         ScaleAlgorithm::Bicubic,
+        ScaleAlgorithm::Lanczos3,
     ] {
         let up = scale_video_frame(&src_yuv, 32, 24, algo).unwrap();
         assert_eq!(up.width, 32);

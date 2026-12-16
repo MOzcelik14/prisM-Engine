@@ -18,6 +18,8 @@ pub enum ScaleAlgorithm {
     Bilinear,
     /// Catmull-Rom 4x4 bicubic interpolation (`a = -0.5`).
     Bicubic,
+    /// 6x6 Lanczos windowed-sinc interpolation (`a = 3`).
+    Lanczos3,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +42,12 @@ struct LinearTap {
 struct CubicTap {
     idx: [usize; 4],
     w: [f64; 4],
+}
+
+#[derive(Clone, Copy)]
+struct LanczosTap {
+    idx: [usize; 6],
+    w: [f64; 6],
 }
 
 /// Resizes `frame` to `(target_width, target_height)` using `algorithm`.
@@ -181,7 +189,7 @@ pub fn scale_video_frame_into(
     Ok(())
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn scale_plane_channels<const CH: usize>(
     src: &Plane,
     dst: &mut Plane,
@@ -272,6 +280,25 @@ fn scale_plane_channels<const CH: usize>(
                 dst_data,
                 |start_y, rows, out| {
                     scale_bicubic_rows::<CH>(
+                        start_y, rows, src_h, dst_h, src_stride, dst_stride, src_data, &x_taps, out,
+                    );
+                },
+            );
+        }
+        ScaleAlgorithm::Lanczos3 => {
+            let x_taps: Vec<LanczosTap> = (0..dst_w)
+                .map(|dx| {
+                    let pos = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64)) - 0.5;
+                    lanczos_taps(pos, src_w)
+                })
+                .collect();
+            run_row_strips(
+                workers,
+                dst_h,
+                dst_stride,
+                dst_data,
+                |start_y, rows, out| {
+                    scale_lanczos_rows::<CH>(
                         start_y, rows, src_h, dst_h, src_stride, dst_stride, src_data, &x_taps, out,
                     );
                 },
@@ -497,6 +524,108 @@ fn catmull_rom(t: f64) -> f64 {
         1.5 * x * x * x - 2.5 * x * x + 1.0
     } else if x < 2.0 {
         -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments
+)]
+fn scale_lanczos_rows<const CH: usize>(
+    start_y: usize,
+    row_count: usize,
+    src_h: usize,
+    dst_h: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    src_data: &[u8],
+    x_taps: &[LanczosTap],
+    dst_data: &mut [u8],
+) {
+    for local_y in 0..row_count {
+        let dy = start_y + local_y;
+        let src_row = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64)) - 0.5;
+        let y_tap = lanczos_taps(src_row, src_h);
+        let rows = [
+            &src_data[y_tap.idx[0] * src_stride..],
+            &src_data[y_tap.idx[1] * src_stride..],
+            &src_data[y_tap.idx[2] * src_stride..],
+            &src_data[y_tap.idx[3] * src_stride..],
+            &src_data[y_tap.idx[4] * src_stride..],
+            &src_data[y_tap.idx[5] * src_stride..],
+        ];
+        let d_off = local_y * dst_stride;
+
+        for (dx, tap) in x_taps.iter().enumerate() {
+            let dp = d_off + dx * CH;
+            let xi = [
+                tap.idx[0] * CH,
+                tap.idx[1] * CH,
+                tap.idx[2] * CH,
+                tap.idx[3] * CH,
+                tap.idx[4] * CH,
+                tap.idx[5] * CH,
+            ];
+            for c in 0..CH {
+                let mut acc = 0.0_f64;
+                for (j, row) in rows.iter().enumerate() {
+                    let row_val = tap.w[0] * f64::from(row[xi[0] + c])
+                        + tap.w[1] * f64::from(row[xi[1] + c])
+                        + tap.w[2] * f64::from(row[xi[2] + c])
+                        + tap.w[3] * f64::from(row[xi[3] + c])
+                        + tap.w[4] * f64::from(row[xi[4] + c])
+                        + tap.w[5] * f64::from(row[xi[5] + c]);
+                    acc += y_tap.w[j] * row_val;
+                }
+                dst_data[dp + c] = acc.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[inline]
+fn lanczos_taps(pos: f64, len: usize) -> LanczosTap {
+    let clamped = pos.clamp(0.0, (len - 1) as f64);
+    let base = clamped.floor();
+    let f = clamped - base;
+    let base_i = base as isize;
+    let max_i = isize::try_from(len - 1).unwrap_or(isize::MAX);
+
+    let mut idx = [0_usize; 6];
+    let mut w = [0.0_f64; 6];
+    let mut sum = 0.0_f64;
+    for (n, k) in (-2_isize..=3).enumerate() {
+        let clamped_i = (base_i + k).clamp(0, max_i);
+        #[allow(clippy::cast_sign_loss)]
+        {
+            idx[n] = clamped_i as usize;
+        }
+        let weight = lanczos3_weight((k as f64) - f);
+        w[n] = weight;
+        sum += weight;
+    }
+    if sum.abs() > 1e-12 {
+        for val in &mut w {
+            *val /= sum;
+        }
+    }
+    LanczosTap { idx, w }
+}
+
+#[inline]
+fn lanczos3_weight(t: f64) -> f64 {
+    let x = t.abs();
+    if x < 1e-12 {
+        1.0
+    } else if x < 3.0 {
+        let px = std::f64::consts::PI * x;
+        let px3 = px / 3.0;
+        (px.sin() / px) * (px3.sin() / px3)
     } else {
         0.0
     }
