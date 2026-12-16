@@ -96,8 +96,44 @@ impl CodecRegistry {
             .any(|entry| &entry.descriptor.codec_id == codec_id)
     }
 
+    /// Returns `true` if at least one hardware-accelerated decoder supports `codec_id`.
+    pub fn supports_hardware_decoder(&self, codec_id: &CodecId) -> bool {
+        self.decoders.iter().any(|entry| {
+            &entry.descriptor.codec_id == codec_id
+                && entry.descriptor.capabilities.hardware_accelerated
+        })
+    }
+
+    /// Returns `true` if at least one hardware-accelerated encoder supports `codec_id`.
+    pub fn supports_hardware_encoder(&self, codec_id: &CodecId) -> bool {
+        self.encoders.iter().any(|entry| {
+            &entry.descriptor.codec_id == codec_id
+                && entry.descriptor.capabilities.hardware_accelerated
+        })
+    }
+
     /// Creates a decoder for `params` using the first matching registered backend.
     pub fn create_decoder(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
+        self.create_decoder_with_preference(params, false)
+    }
+
+    /// Creates a decoder for `params`, preferring hardware-accelerated backends when
+    /// `prefer_hardware` is `true` and falling back to software backends if unavailable or failing.
+    pub fn create_decoder_with_preference(
+        &self,
+        params: &CodecParameters,
+        prefer_hardware: bool,
+    ) -> Result<Box<dyn Decoder>> {
+        if prefer_hardware {
+            for entry in &self.decoders {
+                if entry.descriptor.codec_id == params.codec_id
+                    && entry.descriptor.capabilities.hardware_accelerated
+                    && let Ok(dec) = (entry.factory)(params)
+                {
+                    return Ok(dec);
+                }
+            }
+        }
         for entry in &self.decoders {
             if entry.descriptor.codec_id == params.codec_id {
                 return (entry.factory)(params);
@@ -108,6 +144,26 @@ impl CodecRegistry {
 
     /// Creates an encoder for `params` using the first matching registered backend.
     pub fn create_encoder(&self, params: &CodecParameters) -> Result<Box<dyn Encoder>> {
+        self.create_encoder_with_preference(params, false)
+    }
+
+    /// Creates an encoder for `params`, preferring hardware-accelerated backends when
+    /// `prefer_hardware` is `true` and falling back to software backends if unavailable or failing.
+    pub fn create_encoder_with_preference(
+        &self,
+        params: &CodecParameters,
+        prefer_hardware: bool,
+    ) -> Result<Box<dyn Encoder>> {
+        if prefer_hardware {
+            for entry in &self.encoders {
+                if entry.descriptor.codec_id == params.codec_id
+                    && entry.descriptor.capabilities.hardware_accelerated
+                    && let Ok(enc) = (entry.factory)(params)
+                {
+                    return Ok(enc);
+                }
+            }
+        }
         for entry in &self.encoders {
             if entry.descriptor.codec_id == params.codec_id {
                 return (entry.factory)(params);
