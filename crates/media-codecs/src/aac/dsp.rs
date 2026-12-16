@@ -178,12 +178,22 @@ fn dequantize_and_pns(
     let swb = swb_table(ics.info.window_sequence.is_short(), sfi);
     let mut w_start = 0_usize;
 
-    for g in 0..ics.info.num_window_groups {
+    let num_groups = ics.info.num_window_groups.min(ics.sfb_cb.len());
+    for g in 0..num_groups {
         let group_len = ics.info.window_group_length[g];
-        for sfb in 0..ics.info.max_sfb {
+        let max_sfb = ics
+            .info
+            .max_sfb
+            .min(swb.len().saturating_sub(1))
+            .min(ics.sfb_cb[g].len())
+            .min(ics.scale_factors[g].len());
+        for sfb in 0..max_sfb {
             let cb = ics.sfb_cb[g][sfb];
-            let start = usize::from(swb[sfb]);
-            let end = usize::from(swb[sfb + 1]);
+            let start = usize::from(swb[sfb]).min(128);
+            let end = usize::from(swb[sfb + 1]).min(128);
+            if start >= end {
+                continue;
+            }
             if cb == ZERO_HCB || cb == INTENSITY_HCB || cb == INTENSITY_HCB2 {
                 continue;
             }
@@ -239,9 +249,24 @@ fn apply_stereo_tools(
     let swb = swb_table(is_short, sfi);
     let mut w_start = 0_usize;
 
-    for g in 0..right.info.num_window_groups {
+    let num_groups = right
+        .info
+        .num_window_groups
+        .min(left.info.num_window_groups)
+        .min(left.sfb_cb.len())
+        .min(right.sfb_cb.len())
+        .min(ms_mask.used.len());
+    for g in 0..num_groups {
         let group_len = right.info.window_group_length[g];
-        let max_sfb = left.info.max_sfb.max(right.info.max_sfb);
+        let max_sfb = left
+            .info
+            .max_sfb
+            .max(right.info.max_sfb)
+            .min(swb.len().saturating_sub(1))
+            .min(left.sfb_cb[g].len())
+            .min(right.sfb_cb[g].len())
+            .min(right.scale_factors[g].len())
+            .min(ms_mask.used[g].len());
         for sfb in 0..max_sfb {
             let l_cb = left.sfb_cb[g][sfb];
             let r_cb = right.sfb_cb[g][sfb];
@@ -250,8 +275,11 @@ fn apply_stereo_tools(
                 1 => ms_mask.used[g][sfb],
                 _ => false,
             };
-            let start = usize::from(swb[sfb]);
-            let end = usize::from(swb[sfb + 1]);
+            let start = usize::from(swb[sfb]).min(128);
+            let end = usize::from(swb[sfb + 1]).min(128);
+            if start >= end {
+                continue;
+            }
 
             if r_cb == INTENSITY_HCB || r_cb == INTENSITY_HCB2 {
                 let dir = if r_cb == INTENSITY_HCB { 1.0 } else { -1.0 };
