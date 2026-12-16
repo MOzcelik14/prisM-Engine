@@ -9,7 +9,7 @@ use media_codecs::{
     AacEncoder, AacEncoderConfig, Av1Encoder, Av1EncoderConfig, DecodedFrame, Encoder, H264Encoder,
     H264EncoderConfig, OpusEncoder, OpusEncoderConfig, PcmEncoder,
 };
-use media_container::{MkvMuxer, Mp4Muxer, Muxer, WavMuxer, WebmMuxer};
+use media_container::{MkvMuxer, Mp4Muxer, Muxer, OggMuxer, WavMuxer, WebmMuxer};
 use media_core::{
     AudioParameters, CodecId, CodecParameters, MediaError, MediaType, Metadata, Packet, Result,
     Stream, StreamId, TimeBase,
@@ -483,6 +483,94 @@ impl<W: Write + Seek + Send> WavExportSession<W> {
     }
 
     /// Flushes remaining audio and finalizes RIFF/WAVE headers, returning packet count.
+    pub fn finish(mut self, cancel: Option<&CancellationToken>) -> Result<u64> {
+        check_cancelled(cancel)?;
+        self.encoder.flush()?;
+        loop {
+            check_cancelled(cancel)?;
+            match self.encoder.receive_packet() {
+                Ok(mut pkt) => {
+                    pkt.stream_id = self.stream_id;
+                    self.muxer.write_packet(&pkt)?;
+                    self.packets += 1;
+                }
+                Err(MediaError::NeedMoreData | MediaError::EndOfStream) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        self.muxer.finalize()?;
+        Ok(self.packets)
+    }
+}
+
+/// High-level audio-only Ogg/Opus (`.opus` / `.ogg`) export session encoding [`AudioFrame`]s as Opus.
+pub struct OggOpusExportSession<W: Write + Send> {
+    muxer: OggMuxer<W>,
+    encoder: OpusEncoder,
+    stream_id: StreamId,
+    packets: u64,
+}
+
+impl OggOpusExportSession<BufWriter<File>> {
+    /// Opens an [`OggOpusExportSession`] writing Ogg/Opus output to `path`.
+    pub fn create(path: impl AsRef<Path>, channels: u16, bitrate_bps: u32) -> Result<Self> {
+        let file = File::create(path)?;
+        Self::new(BufWriter::new(file), channels, bitrate_bps)
+    }
+}
+
+impl<W: Write + Send> OggOpusExportSession<W> {
+    /// Creates a new [`OggOpusExportSession`] writing Ogg/Opus output to `writer`.
+    pub fn new(writer: W, channels: u16, bitrate_bps: u32) -> Result<Self> {
+        let mut cfg = OpusEncoderConfig::new(48_000, channels);
+        cfg.bitrate_bps = bitrate_bps;
+        let encoder = OpusEncoder::new(cfg)?;
+        let params = encoder.codec_parameters();
+        let stream = Stream {
+            id: StreamId(1),
+            index: 0,
+            media_type: MediaType::Audio,
+            codec: params,
+            time_base: TimeBase::new(1, 48_000)?,
+            duration: None,
+            start_time: Some(0),
+            metadata: Metadata::default(),
+        };
+        let mut muxer = OggMuxer::new(writer);
+        let stream_id = muxer.add_stream(&stream)?;
+        muxer.write_header()?;
+        Ok(Self {
+            muxer,
+            encoder,
+            stream_id,
+            packets: 0,
+        })
+    }
+
+    /// Encodes and writes an [`AudioFrame`] into the Ogg/Opus stream.
+    pub fn push_audio(
+        &mut self,
+        frame: &AudioFrame,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
+        check_cancelled(cancel)?;
+        self.encoder
+            .send_frame(&DecodedFrame::Audio(frame.clone()))?;
+        loop {
+            check_cancelled(cancel)?;
+            match self.encoder.receive_packet() {
+                Ok(mut pkt) => {
+                    pkt.stream_id = self.stream_id;
+                    self.muxer.write_packet(&pkt)?;
+                    self.packets += 1;
+                }
+                Err(MediaError::NeedMoreData | MediaError::EndOfStream) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Flushes remaining audio and finalizes the Ogg/Opus stream, returning packet count.
     pub fn finish(mut self, cancel: Option<&CancellationToken>) -> Result<u64> {
         check_cancelled(cancel)?;
         self.encoder.flush()?;

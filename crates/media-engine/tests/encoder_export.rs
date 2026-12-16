@@ -731,3 +731,53 @@ fn mp4_faststart_places_moov_before_mdat_and_roundtrips() {
     let prog_boxes = top_level_boxes(&progressive_bytes);
     assert_eq!(prog_boxes, vec![*b"ftyp", *b"mdat", *b"moov"]);
 }
+
+#[test]
+fn ogg_opus_export_session_roundtrips_and_probes() {
+    use media_core::CodecId;
+    use media_engine::OggOpusExportSession;
+
+    let a_tb = TimeBase::new(1, 48_000).unwrap();
+    let mut ogg_buf = Vec::new();
+    let mut sess = OggOpusExportSession::new(&mut ogg_buf, 2, 96_000).expect("ogg opus session");
+    for i in 0..5_i64 {
+        let mut a_info = FrameInfo::new(a_tb);
+        a_info.pts = Some(i * 960);
+        a_info.duration = Some(960);
+        let mut af = AudioFrame::allocate(
+            48_000,
+            ChannelLayout::Stereo,
+            SampleFormat::F32,
+            SampleLayout::Interleaved,
+            960,
+            a_info,
+        )
+        .unwrap();
+        if let Some(plane) = af.buffer.planes_mut().first_mut() {
+            for (idx, chunk) in plane.chunks_exact_mut(8).enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let sample = ((idx as f32) * 0.08).sin() * 0.2;
+                let bytes = sample.to_le_bytes();
+                chunk[..4].copy_from_slice(&bytes);
+                chunk[4..].copy_from_slice(&bytes);
+            }
+        }
+        sess.push_audio(&af, None).expect("push opus audio");
+    }
+    let pkts = sess.finish(None).expect("finish ogg opus");
+    assert_eq!(pkts, 5);
+    assert!(ogg_buf.starts_with(b"OggS"));
+
+    let mut dec = MediaSession::open_auto_builtin(MemorySource::from_vec(ogg_buf))
+        .expect("open exported ogg");
+    assert_eq!(dec.media_info().format_name, "ogg");
+    assert_eq!(dec.media_info().streams[0].codec.codec_id, CodecId::Opus);
+
+    let mut a_cnt = 0_usize;
+    while let Ok((_, frame)) = dec.next_frame() {
+        if matches!(frame, DecodedFrame::Audio(_)) {
+            a_cnt += 1;
+        }
+    }
+    assert_eq!(a_cnt, 5);
+}

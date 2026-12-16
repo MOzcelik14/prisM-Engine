@@ -19,7 +19,7 @@ pub use mkv::{MkvDemuxer, MkvMuxer, WebmMuxer};
 pub use mp3::Mp3Demuxer;
 pub use mp4::{Mp4Demuxer, Mp4Muxer};
 pub use muxer::Muxer;
-pub use ogg::OggDemuxer;
+pub use ogg::{OggDemuxer, OggMuxer};
 pub use probe::{
     ProbeConfidence, ProbeResult, open_demuxer, probe_container, probe_flac, probe_mkv, probe_mp3,
     probe_mp4, probe_ogg, probe_wav,
