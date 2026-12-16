@@ -17,6 +17,7 @@ use crate::encoder::Encoder;
 use crate::h264::cavlc_tables::{
     encode_coeff_token_exact, encode_run_before_exact, encode_total_zeros_exact,
 };
+use crate::h264::inter::{mc_chroma_plane, mc_luma_plane};
 use crate::h264::macroblock::MacroblockContext;
 use crate::h264::transform::{
     dequant_4x4, dequant_chroma_dc_scaled, dequant_luma_dc_scaled, hadamard_2x2, hadamard_4x4,
@@ -484,11 +485,11 @@ impl H264Encoder {
                 let mb_idx = mb_y * self.mb_w + mb_x;
                 let (skip_mvx, skip_mvy) = self.mb_ctx.predict_mv_pskip(mb_x, mb_y);
 
-                // P_Skip check (only when predicted MV is even-integer-pel so chroma aligns cleanly)
-                if skip_mvx % 8 == 0 && skip_mvy % 8 == 0 {
+                // P_Skip check (supports any quarter-pel / half-pel / integer predicted MV)
+                let (skip_sad, skip_max) = if skip_mvx % 4 == 0 && skip_mvy % 4 == 0 {
                     let sdx = (skip_mvx / 4) as isize;
                     let sdy = (skip_mvy / 4) as isize;
-                    let (skip_sad, skip_max) = sad_and_max_luma_16x16(
+                    sad_and_max_luma_16x16(
                         y_p.data(),
                         y_p.stride(),
                         w,
@@ -499,36 +500,51 @@ impl H264Encoder {
                         mb_y,
                         sdx,
                         sdy,
+                    )
+                } else {
+                    sad_and_max_luma_qpel(
+                        y_p.data(),
+                        y_p.stride(),
+                        w,
+                        h,
+                        &self.ref_y,
+                        y_stride_r,
+                        self.mb_w * 16,
+                        self.mb_h * 16,
+                        mb_x,
+                        mb_y,
+                        skip_mvx,
+                        skip_mvy,
+                    )
+                };
+                if skip_max <= max_skip_diff && skip_sad <= max_skip_sad {
+                    copy_ref_mb_to_recon(
+                        &self.ref_y,
+                        &self.ref_u,
+                        &self.ref_v,
+                        &mut self.recon_y,
+                        &mut self.recon_u,
+                        &mut self.recon_v,
+                        y_stride_r,
+                        c_stride_r,
+                        self.mb_w,
+                        self.mb_h,
+                        mb_x,
+                        mb_y,
+                        skip_mvx,
+                        skip_mvy,
                     );
-                    if skip_max <= max_skip_diff && skip_sad <= max_skip_sad {
-                        copy_ref_mb_to_recon(
-                            &self.ref_y,
-                            &self.ref_u,
-                            &self.ref_v,
-                            &mut self.recon_y,
-                            &mut self.recon_u,
-                            &mut self.recon_v,
-                            y_stride_r,
-                            c_stride_r,
-                            self.mb_w,
-                            self.mb_h,
-                            mb_x,
-                            mb_y,
-                            sdx,
-                            sdy,
-                        );
-                        self.mb_ctx
-                            .set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (skip_mvx, skip_mvy), 0);
-                        self.mb_ctx.mb_is_intra[mb_idx] = false;
-                        skip_run += 1;
-                        continue;
-                    }
+                    self.mb_ctx
+                        .set_rect_mv(mb_x, mb_y, 0, 0, 4, 4, (skip_mvx, skip_mvy), 0);
+                    self.mb_ctx.mb_is_intra[mb_idx] = false;
+                    skip_run += 1;
+                    continue;
                 }
 
                 bw.write_ue(skip_run);
                 skip_run = 0;
 
-                // Motion estimation over even integer-pel offsets in [-8..=8]
+                // Stage 1: Coarse integer-pel ME over [-8..=8] step 2
                 let mut best_dx = 0_isize;
                 let mut best_dy = 0_isize;
                 let (mut best_sad, _) = sad_and_max_luma_16x16(
@@ -544,7 +560,7 @@ impl H264Encoder {
                     0,
                 );
                 if best_sad > 0 {
-                    'me_search: for dy in [-8_isize, -6, -4, -2, 0, 2, 4, 6, 8] {
+                    'me_coarse: for dy in [-8_isize, -6, -4, -2, 0, 2, 4, 6, 8] {
                         for dx in [-8_isize, -6, -4, -2, 0, 2, 4, 6, 8] {
                             if dx == 0 && dy == 0 {
                                 continue;
@@ -566,8 +582,84 @@ impl H264Encoder {
                                 best_dx = dx;
                                 best_dy = dy;
                                 if best_sad == 0 {
-                                    break 'me_search;
+                                    break 'me_coarse;
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Stage 2: 1-pixel integer refinement around coarse best
+                if best_sad > 0 {
+                    let cx = best_dx;
+                    let cy = best_dy;
+                    'me_1px: for dy in (cy - 1)..=(cy + 1) {
+                        for dx in (cx - 1)..=(cx + 1) {
+                            if dx == cx && dy == cy {
+                                continue;
+                            }
+                            let (sad, _) = sad_and_max_luma_16x16(
+                                y_p.data(),
+                                y_p.stride(),
+                                w,
+                                h,
+                                &self.ref_y,
+                                y_stride_r,
+                                mb_x,
+                                mb_y,
+                                dx,
+                                dy,
+                            );
+                            if sad < best_sad {
+                                best_sad = sad;
+                                best_dx = dx;
+                                best_dy = dy;
+                                if best_sad == 0 {
+                                    break 'me_1px;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Stage 3: Half-pel refinement (±2 quarter-pel units)
+                let mut best_mvx = i32::try_from(best_dx * 4).unwrap_or(0);
+                let mut best_mvy = i32::try_from(best_dy * 4).unwrap_or(0);
+                if best_sad > 0 {
+                    let base_mvx = best_mvx;
+                    let base_mvy = best_mvy;
+                    for (ox, oy) in [
+                        (-2, 0),
+                        (2, 0),
+                        (0, -2),
+                        (0, 2),
+                        (-2, -2),
+                        (2, -2),
+                        (-2, 2),
+                        (2, 2),
+                    ] {
+                        let cand_x = base_mvx + ox;
+                        let cand_y = base_mvy + oy;
+                        let (sad, _) = sad_and_max_luma_qpel(
+                            y_p.data(),
+                            y_p.stride(),
+                            w,
+                            h,
+                            &self.ref_y,
+                            y_stride_r,
+                            self.mb_w * 16,
+                            self.mb_h * 16,
+                            mb_x,
+                            mb_y,
+                            cand_x,
+                            cand_y,
+                        );
+                        if sad < best_sad {
+                            best_sad = sad;
+                            best_mvx = cand_x;
+                            best_mvy = cand_y;
+                            if best_sad == 0 {
+                                break;
                             }
                         }
                     }
@@ -579,8 +671,8 @@ impl H264Encoder {
                 if best_sad <= intra_sad.saturating_add(32) {
                     // Encode P_L0_16x16 (mb_type = 0)
                     bw.write_ue(0);
-                    let mv_x = i32::try_from(best_dx * 4).unwrap_or(0);
-                    let mv_y = i32::try_from(best_dy * 4).unwrap_or(0);
+                    let mv_x = best_mvx;
+                    let mv_y = best_mvy;
                     let (mvp_x, mvp_y) = self.mb_ctx.predict_mv_4x4(mb_x, mb_y, 0, 0, 4, 0);
                     bw.write_se(mv_x - mvp_x);
                     bw.write_se(mv_y - mvp_y);
@@ -601,8 +693,8 @@ impl H264Encoder {
                         self.mb_h,
                         mb_x,
                         mb_y,
-                        best_dx,
-                        best_dy,
+                        mv_x,
+                        mv_y,
                     );
 
                     let (luma_blocks, cbp_luma) = encode_inter_luma_blocks(
@@ -1400,6 +1492,56 @@ fn sad_luma_dc_16x16(
     clippy::cast_sign_loss,
     clippy::similar_names
 )]
+fn sad_and_max_luma_qpel(
+    src_y: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    ref_y: &[u8],
+    ref_stride: usize,
+    ref_w: usize,
+    ref_h: usize,
+    mb_x: usize,
+    mb_y: usize,
+    mv_x: i32,
+    mv_y: i32,
+) -> (u32, u32) {
+    let mut pred = [0_u8; 256];
+    mc_luma_plane(
+        ref_y,
+        ref_stride,
+        ref_w,
+        ref_h,
+        (mb_x * 16) as isize,
+        (mb_y * 16) as isize,
+        16,
+        16,
+        mv_x,
+        mv_y,
+        &mut pred,
+    );
+    let mut sad = 0_u32;
+    let mut max_diff = 0_u32;
+    for r in 0..16_usize {
+        let sy = (mb_y * 16 + r).min(h - 1);
+        let src_row = &src_y[sy * src_stride..];
+        let pred_row = &pred[r * 16..];
+        for (c, &p) in pred_row.iter().enumerate().take(16) {
+            let sx = (mb_x * 16 + c).min(w - 1);
+            let diff = src_row[sx].abs_diff(p);
+            sad += u32::from(diff);
+            max_diff = max_diff.max(u32::from(diff));
+        }
+    }
+    (sad, max_diff)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::similar_names
+)]
 fn copy_ref_mb_to_recon(
     ref_y: &[u8],
     ref_u: &[u8],
@@ -1413,37 +1555,46 @@ fn copy_ref_mb_to_recon(
     mb_h: usize,
     mb_x: usize,
     mb_y: usize,
-    dx: isize,
-    dy: isize,
+    mv_x: i32,
+    mv_y: i32,
 ) {
-    let y_w = (mb_w * 16) as isize;
-    let y_h = (mb_h * 16) as isize;
-    let base_yx = (mb_x * 16) as isize;
-    let base_yy = (mb_y * 16) as isize;
+    let mut y_pred = [0_u8; 256];
+    mc_luma_plane(
+        ref_y,
+        y_stride,
+        mb_w * 16,
+        mb_h * 16,
+        (mb_x * 16) as isize,
+        (mb_y * 16) as isize,
+        16,
+        16,
+        mv_x,
+        mv_y,
+        &mut y_pred,
+    );
     for r in 0..16_usize {
-        let dst_y = mb_y * 16 + r;
-        let ry = (base_yy + r as isize + dy).clamp(0, y_h - 1) as usize;
-        for c in 0..16_usize {
-            let dst_x = mb_x * 16 + c;
-            let rx = (base_yx + c as isize + dx).clamp(0, y_w - 1) as usize;
-            recon_y[dst_y * y_stride + dst_x] = ref_y[ry * y_stride + rx];
-        }
+        let dst_row = (mb_y * 16 + r) * y_stride + mb_x * 16;
+        recon_y[dst_row..dst_row + 16].copy_from_slice(&y_pred[r * 16..(r + 1) * 16]);
     }
 
-    let c_w = (mb_w * 8) as isize;
-    let c_h = (mb_h * 8) as isize;
-    let cdx = dx / 2;
-    let cdy = dy / 2;
-    let base_cx = (mb_x * 8) as isize;
-    let base_cy = (mb_y * 8) as isize;
-    for r in 0..8_usize {
-        let dst_y = mb_y * 8 + r;
-        let ry = (base_cy + r as isize + cdy).clamp(0, c_h - 1) as usize;
-        for c in 0..8_usize {
-            let dst_x = mb_x * 8 + c;
-            let rx = (base_cx + c as isize + cdx).clamp(0, c_w - 1) as usize;
-            recon_u[dst_y * c_stride + dst_x] = ref_u[ry * c_stride + rx];
-            recon_v[dst_y * c_stride + dst_x] = ref_v[ry * c_stride + rx];
+    let mut c_pred = [0_u8; 64];
+    for (ref_c, recon_c) in [(ref_u, recon_u), (ref_v, recon_v)] {
+        mc_chroma_plane(
+            ref_c,
+            c_stride,
+            mb_w * 8,
+            mb_h * 8,
+            (mb_x * 8) as isize,
+            (mb_y * 8) as isize,
+            8,
+            8,
+            mv_x,
+            mv_y,
+            &mut c_pred,
+        );
+        for r in 0..8_usize {
+            let dst_row = (mb_y * 8 + r) * c_stride + mb_x * 8;
+            recon_c[dst_row..dst_row + 8].copy_from_slice(&c_pred[r * 8..(r + 1) * 8]);
         }
     }
 }

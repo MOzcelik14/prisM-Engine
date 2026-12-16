@@ -781,3 +781,62 @@ fn ogg_opus_export_session_roundtrips_and_probes() {
     }
     assert_eq!(a_cnt, 5);
 }
+
+#[test]
+fn h264_encoder_p_frame_odd_pixel_motion_roundtrip() {
+    use media_codecs::h264::H264Decoder;
+    use media_codecs::{Decoder, Encoder, H264Encoder, H264EncoderConfig};
+
+    let mut cfg = H264EncoderConfig::new(64, 64);
+    cfg.qp = 24;
+    cfg.keyframe_interval = 30;
+    let mut enc = H264Encoder::new(cfg).expect("h264 encoder");
+    let params = enc.codec_parameters(30, 1);
+    let mut dec = H264Decoder::new(&params).expect("h264 decoder");
+
+    let tb = TimeBase::new(1, 30).unwrap();
+    let make_shifted = |shift_x: usize, shift_y: usize, pts: i64| -> VideoFrame {
+        let mut info = FrameInfo::new(tb);
+        info.pts = Some(pts);
+        info.duration = Some(1);
+        let mut vf = VideoFrame::allocate(64, 64, PixelFormat::Yuv420p, info).unwrap();
+        let planes = vf.buffer.planes_mut();
+        let y_stride = planes[0].stride();
+        let y_data = planes[0].data_mut();
+        for y in 0..64 {
+            for x in 0..64 {
+                let sx = (x + shift_x) % 64;
+                let sy = (y + shift_y) % 64;
+                y_data[y * y_stride + x] =
+                    u8::try_from(((sx * 3 + sy * 5) % 200) + 24).unwrap_or(128);
+            }
+        }
+        vf
+    };
+
+    let f0 = make_shifted(0, 0, 0);
+    let f1 = make_shifted(3, 1, 1);
+    for vf in [&f0, &f1] {
+        enc.send_frame(&DecodedFrame::Video(vf.clone()))
+            .expect("send frame");
+        let pkt = enc.receive_packet().expect("receive packet");
+        dec.send_packet(&pkt).expect("decode packet");
+        let DecodedFrame::Video(decoded) = dec.receive_frame().expect("decoded frame") else {
+            panic!("expected video");
+        };
+        let orig_y = vf.buffer.planes()[0].data();
+        let dec_y = decoded.buffer.planes()[0].data();
+        let sad: u64 = orig_y
+            .iter()
+            .zip(dec_y.iter())
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let mad = sad as f64 / orig_y.len() as f64;
+        assert!(
+            mad < 8.0,
+            "pts {} MAD too high: {mad:.2}",
+            vf.info.pts.unwrap_or(0)
+        );
+    }
+}

@@ -45,10 +45,37 @@ pub fn mc_luma_block(
     out: &mut [u8],
 ) {
     let plane = &ref_frame.buffer.planes()[0];
-    let stride = plane.stride();
-    let data = plane.data();
-    let w = ref_frame.width as isize;
-    let h = ref_frame.height as isize;
+    mc_luma_plane(
+        plane.data(),
+        plane.stride(),
+        ref_frame.width as usize,
+        ref_frame.height as usize,
+        dst_x,
+        dst_y,
+        bw,
+        bh,
+        mv_x,
+        mv_y,
+        out,
+    );
+}
+
+/// Performs quarter-pel luma motion compensation directly from a raw luma plane slice.
+pub(crate) fn mc_luma_plane(
+    data: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    dst_x: isize,
+    dst_y: isize,
+    bw: usize,
+    bh: usize,
+    mv_x: i32,
+    mv_y: i32,
+    out: &mut [u8],
+) {
+    let w = width as isize;
+    let h = height as isize;
 
     let int_x = dst_x + isize::try_from(mv_x.div_euclid(4)).unwrap_or(0);
     let int_y = dst_y + isize::try_from(mv_y.div_euclid(4)).unwrap_or(0);
@@ -353,10 +380,37 @@ pub fn mc_chroma_block(
     out: &mut [u8],
 ) {
     let plane = &ref_frame.buffer.planes()[plane_idx];
-    let stride = plane.stride();
-    let data = plane.data();
-    let chroma_w = ref_frame.width.div_ceil(2) as isize;
-    let chroma_h = ref_frame.height.div_ceil(2) as isize;
+    mc_chroma_plane(
+        plane.data(),
+        plane.stride(),
+        ref_frame.width.div_ceil(2) as usize,
+        ref_frame.height.div_ceil(2) as usize,
+        dst_x,
+        dst_y,
+        bw,
+        bh,
+        mv_x,
+        mv_y,
+        out,
+    );
+}
+
+/// Performs eighth-pel chroma motion compensation directly from a raw chroma plane slice.
+pub(crate) fn mc_chroma_plane(
+    data: &[u8],
+    stride: usize,
+    chroma_width: usize,
+    chroma_height: usize,
+    dst_x: isize,
+    dst_y: isize,
+    bw: usize,
+    bh: usize,
+    mv_x: i32,
+    mv_y: i32,
+    out: &mut [u8],
+) {
+    let chroma_w = chroma_width as isize;
+    let chroma_h = chroma_height as isize;
 
     let int_x = dst_x + isize::try_from(mv_x.div_euclid(8)).unwrap_or(0);
     let int_y = dst_y + isize::try_from(mv_y.div_euclid(8)).unwrap_or(0);
