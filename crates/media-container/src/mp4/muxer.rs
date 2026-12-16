@@ -1,13 +1,87 @@
 //! ISO Base Media File Format (ISO BMFF / MP4) [`Muxer`] implementation.
 
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use media_core::{CodecId, MediaError, MediaType, Packet, Result, Stream, StreamId, TimeBase};
 
 use crate::muxer::Muxer;
 
 const MOVIE_TIMESCALE: u32 = 1_000;
+const FASTSTART_MEM_LIMIT: usize = 16 * 1024 * 1024;
+static FASTSTART_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+enum MdatStaging {
+    Direct,
+    Memory(Vec<u8>),
+    TempFile { file: File, path: PathBuf },
+}
+
+impl Drop for MdatStaging {
+    fn drop(&mut self) {
+        if let Self::TempFile { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl MdatStaging {
+    fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+        match self {
+            Self::Direct => Ok(()),
+            Self::Memory(buf) => {
+                if buf.len().saturating_add(data.len()) > FASTSTART_MEM_LIMIT {
+                    let seq = FASTSTART_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let path = std::env::temp_dir().join(format!(
+                        "prism_mp4_faststart_{}_{}.tmp",
+                        std::process::id(),
+                        seq
+                    ));
+                    let mut file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)?;
+                    file.write_all(buf)?;
+                    file.write_all(data)?;
+                    *self = Self::TempFile { file, path };
+                } else {
+                    buf.extend_from_slice(data);
+                }
+                Ok(())
+            }
+            Self::TempFile { file, .. } => {
+                file.write_all(data)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn copy_to<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        match self {
+            Self::Direct => Ok(()),
+            Self::Memory(buf) => {
+                writer.write_all(buf)?;
+                buf.clear();
+                buf.shrink_to_fit();
+                Ok(())
+            }
+            Self::TempFile { file, path } => {
+                file.flush()?;
+                file.seek(SeekFrom::Start(0))?;
+                let mut reader = BufReader::new(file);
+                std::io::copy(&mut reader, writer)?;
+                let p = std::mem::take(path);
+                *self = Self::Direct;
+                let _ = std::fs::remove_file(p);
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MuxerState {
@@ -35,11 +109,14 @@ struct MuxTrack {
     samples: Vec<MuxSample>,
 }
 
-/// ISO BMFF (`.mp4`) muxer writing progressive `ftyp` + `mdat` + `moov` containers
+/// ISO BMFF (`.mp4`) muxer writing progressive `ftyp` + `mdat` + `moov` or
+/// web-optimized fast-start `ftyp` + `moov` + `mdat` containers
 /// with B-frame `ctts` v1 composition offsets, `stss` keyframe tables, and 64-bit offsets.
 pub struct Mp4Muxer<W> {
     writer: W,
     state: MuxerState,
+    faststart: bool,
+    staging: MdatStaging,
     mdat_offset: u64,
     mdat_end: u64,
     tracks: Vec<MuxTrack>,
@@ -47,16 +124,37 @@ pub struct Mp4Muxer<W> {
 }
 
 impl<W> Mp4Muxer<W> {
-    /// Creates a new MP4 muxer wrapping `writer`.
+    /// Creates a new progressive MP4 muxer wrapping `writer`.
     pub fn new(writer: W) -> Self {
         Self {
             writer,
             state: MuxerState::Init,
+            faststart: false,
+            staging: MdatStaging::Direct,
             mdat_offset: 0,
             mdat_end: 0,
             tracks: Vec::new(),
             stream_to_track: HashMap::new(),
         }
+    }
+
+    /// Creates a new fast-start (`moov`-before-`mdat`) MP4 muxer wrapping `writer`.
+    pub fn new_faststart(writer: W) -> Self {
+        Self::new(writer).with_faststart(true)
+    }
+
+    /// Enables or disables fast-start (`moov`-before-`mdat`) layout before `write_header`.
+    #[must_use]
+    pub fn with_faststart(mut self, faststart: bool) -> Self {
+        if self.state == MuxerState::Init {
+            self.faststart = faststart;
+        }
+        self
+    }
+
+    /// Returns `true` if fast-start (`moov`-before-`mdat`) layout is enabled.
+    pub fn is_faststart(&self) -> bool {
+        self.faststart
     }
 
     /// Consumes the muxer and returns the underlying writer.
@@ -128,11 +226,16 @@ impl<W: Write + Seek + Send> Muxer for Mp4Muxer<W> {
         self.writer.write_all(&ftyp)?;
 
         self.mdat_offset = self.writer.stream_position()?;
-        // 64-bit extended size mdat header patched in finalize().
-        self.writer.write_all(&1_u32.to_be_bytes())?;
-        self.writer.write_all(b"mdat")?;
-        self.writer.write_all(&0_u64.to_be_bytes())?;
-        self.mdat_end = self.mdat_offset + 16;
+        if self.faststart {
+            self.staging = MdatStaging::Memory(Vec::new());
+            self.mdat_end = 0;
+        } else {
+            // 64-bit extended size mdat header patched in finalize().
+            self.writer.write_all(&1_u32.to_be_bytes())?;
+            self.writer.write_all(b"mdat")?;
+            self.writer.write_all(&0_u64.to_be_bytes())?;
+            self.mdat_end = self.mdat_offset + 16;
+        }
         self.state = MuxerState::Writing;
         Ok(())
     }
@@ -152,7 +255,11 @@ impl<W: Write + Seek + Send> Muxer for Mp4Muxer<W> {
         let size = u32::try_from(packet.data.len())
             .map_err(|_| MediaError::InvalidData("MP4 packet size exceeds u32".to_owned()))?;
         let offset = self.mdat_end;
-        self.writer.write_all(&packet.data)?;
+        if self.faststart {
+            self.staging.write_bytes(&packet.data)?;
+        } else {
+            self.writer.write_all(&packet.data)?;
+        }
         self.mdat_end = self
             .mdat_end
             .checked_add(u64::from(size))
@@ -188,6 +295,54 @@ impl<W: Write + Seek + Send> Muxer for Mp4Muxer<W> {
             return Err(MediaError::InvalidData(
                 "MP4 finalize called before write_header or already finalized".to_owned(),
             ));
+        }
+
+        if self.faststart {
+            let payload_len = self.mdat_end;
+            let rel_offsets: Vec<Vec<u64>> = self
+                .tracks
+                .iter()
+                .map(|t| t.samples.iter().map(|s| s.offset).collect())
+                .collect();
+
+            let mut moov_len = u64::try_from(build_moov(&self.tracks)?.len())
+                .map_err(|_| MediaError::InvalidData("MP4 moov size overflow".to_owned()))?;
+            let mut moov = Vec::new();
+            for _ in 0..3 {
+                let mdat_payload_base = self
+                    .mdat_offset
+                    .checked_add(moov_len)
+                    .and_then(|v| v.checked_add(16))
+                    .ok_or_else(|| {
+                        MediaError::InvalidData("MP4 faststart offset overflow".to_owned())
+                    })?;
+                for (track, rels) in self.tracks.iter_mut().zip(rel_offsets.iter()) {
+                    for (sample, &rel) in track.samples.iter_mut().zip(rels.iter()) {
+                        sample.offset = mdat_payload_base.checked_add(rel).ok_or_else(|| {
+                            MediaError::InvalidData("MP4 sample offset overflow".to_owned())
+                        })?;
+                    }
+                }
+                moov = build_moov(&self.tracks)?;
+                let next_len = u64::try_from(moov.len())
+                    .map_err(|_| MediaError::InvalidData("MP4 moov size overflow".to_owned()))?;
+                if next_len == moov_len {
+                    break;
+                }
+                moov_len = next_len;
+            }
+
+            let mdat_total = 16_u64
+                .checked_add(payload_len)
+                .ok_or_else(|| MediaError::InvalidData("MP4 mdat size overflow".to_owned()))?;
+            self.writer.write_all(&moov)?;
+            self.writer.write_all(&1_u32.to_be_bytes())?;
+            self.writer.write_all(b"mdat")?;
+            self.writer.write_all(&mdat_total.to_be_bytes())?;
+            self.staging.copy_to(&mut self.writer)?;
+            self.writer.flush()?;
+            self.state = MuxerState::Finalized;
+            return Ok(());
         }
 
         let mdat_size = self.mdat_end.saturating_sub(self.mdat_offset);

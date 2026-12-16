@@ -163,6 +163,8 @@ pub struct ExportConfig {
     pub audio: Option<AacEncoderConfig>,
     /// Stream-level metadata preserved on exported tracks.
     pub metadata: Metadata,
+    /// Places MP4 `moov` before `mdat` for instant web/streaming playback (default `true`).
+    pub faststart: bool,
 }
 
 impl ExportConfig {
@@ -175,7 +177,15 @@ impl ExportConfig {
             fps_den: fps_den.max(1),
             audio: Some(AacEncoderConfig::new(48_000, 2)),
             metadata: Metadata::default(),
+            faststart: true,
         }
+    }
+
+    /// Sets whether MP4 exports use fast-start (`moov`-before-`mdat`) layout.
+    #[must_use]
+    pub const fn with_faststart(mut self, faststart: bool) -> Self {
+        self.faststart = faststart;
+        self
     }
 
     /// Creates a `WebM` (AV1 + Opus) video+audio export configuration.
@@ -231,7 +241,9 @@ impl<W: Write + Seek + Send> ExportSession<W> {
                     .transpose()?
                     .map(SessionAudioEncoder::Aac);
                 let mux = match config.container {
-                    ExportContainer::Mp4 => SessionMuxer::Mp4(Mp4Muxer::new(writer)),
+                    ExportContainer::Mp4 => {
+                        SessionMuxer::Mp4(Mp4Muxer::new(writer).with_faststart(config.faststart))
+                    }
                     ExportContainer::Mkv => SessionMuxer::Mkv(MkvMuxer::new(writer)),
                     ExportContainer::Webm => unreachable!(),
                 };

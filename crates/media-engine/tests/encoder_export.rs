@@ -637,3 +637,97 @@ fn h264_encoder_p_frame_compression_and_roundtrip() {
         assert!(mad < 8.0, "frame {idx} MAD too high: {mad:.2}");
     }
 }
+
+#[test]
+fn mp4_faststart_places_moov_before_mdat_and_roundtrips() {
+    fn top_level_boxes(data: &[u8]) -> Vec<[u8; 4]> {
+        let mut boxes = Vec::new();
+        let mut off = 0_usize;
+        while off + 8 <= data.len() {
+            let size32 =
+                u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            let fourcc = [data[off + 4], data[off + 5], data[off + 6], data[off + 7]];
+            boxes.push(fourcc);
+            let box_len = if size32 == 1 {
+                if off + 16 > data.len() {
+                    break;
+                }
+                usize::try_from(u64::from_be_bytes([
+                    data[off + 8],
+                    data[off + 9],
+                    data[off + 10],
+                    data[off + 11],
+                    data[off + 12],
+                    data[off + 13],
+                    data[off + 14],
+                    data[off + 15],
+                ]))
+                .unwrap_or(data.len())
+            } else {
+                usize::try_from(size32).unwrap_or(data.len())
+            };
+            if box_len < 8 {
+                break;
+            }
+            off = off.saturating_add(box_len);
+        }
+        boxes
+    }
+
+    let v_tb = TimeBase::new(1, 30).unwrap();
+    let a_tb = TimeBase::new(1, 48_000).unwrap();
+
+    let run_export = |faststart: bool| -> Vec<u8> {
+        let cfg = ExportConfig::new(32, 32, 30, 1).with_faststart(faststart);
+        let mut buf = Cursor::new(Vec::new());
+        let mut session = ExportSession::new(&mut buf, cfg).expect("export session");
+        for i in 0..3_i64 {
+            let mut info = FrameInfo::new(v_tb);
+            info.pts = Some(i);
+            info.duration = Some(1);
+            session
+                .push_video(
+                    &make_gradient_yuv420p(32, 32, u8::try_from(i * 20).unwrap_or(0), info),
+                    None,
+                )
+                .expect("push video");
+
+            let mut a_info = FrameInfo::new(a_tb);
+            a_info.pts = Some(i * 1024);
+            a_info.duration = Some(1024);
+            let af = AudioFrame::allocate(
+                48_000,
+                ChannelLayout::Stereo,
+                SampleFormat::F32,
+                SampleLayout::Interleaved,
+                1024,
+                a_info,
+            )
+            .unwrap();
+            session.push_audio(&af, None).expect("push audio");
+        }
+        session.finish(None).expect("finish");
+        buf.into_inner()
+    };
+
+    let faststart_bytes = run_export(true);
+    let fs_boxes = top_level_boxes(&faststart_bytes);
+    assert_eq!(fs_boxes, vec![*b"ftyp", *b"moov", *b"mdat"]);
+
+    let mut dec = MediaSession::open_mp4_builtin(MemorySource::from_vec(faststart_bytes))
+        .expect("open faststart mp4");
+    let mut v_cnt = 0_usize;
+    let mut a_cnt = 0_usize;
+    while let Ok((_, frame)) = dec.next_frame() {
+        match frame {
+            DecodedFrame::Video(_) => v_cnt += 1,
+            DecodedFrame::Audio(_) => a_cnt += 1,
+        }
+    }
+    assert_eq!(v_cnt, 3);
+    assert_eq!(a_cnt, 3);
+
+    let progressive_bytes = run_export(false);
+    let prog_boxes = top_level_boxes(&progressive_bytes);
+    assert_eq!(prog_boxes, vec![*b"ftyp", *b"mdat", *b"moov"]);
+}
