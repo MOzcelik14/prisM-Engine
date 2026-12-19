@@ -8,6 +8,10 @@ repository.workspace = true
 license.workspace = true
 description = "Decoder/encoder traits, codec capabilities, and codec registry for prisM. Engine."
 
+[features]
+default = []
+vaapi = []
+
 [dependencies]
 media-audio = { path = "../media-audio" }
 media-core = { path = "../media-core" }

@@ -19,6 +19,8 @@ pub mod opus;
 pub mod opus_enc;
 pub mod pcm;
 pub mod registry;
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub mod vaapi;
 pub mod vorbis_alac;
 
 pub use aac::{AacDecoder, AacEncoder, AacEncoderConfig};

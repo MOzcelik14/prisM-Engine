@@ -8,6 +8,10 @@ repository.workspace = true
 license.workspace = true
 description = "High-level media session, frame-accurate seeking, and cancellation facade for prisM. Engine."
 
+[features]
+default = []
+vaapi = ["media-codecs/vaapi"]
+
 [dependencies]
 media-audio = { path = "../media-audio" }
 media-codecs = { path = "../media-codecs" }
