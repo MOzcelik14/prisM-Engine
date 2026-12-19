@@ -73,18 +73,42 @@ impl MediaSession<Box<dyn Demuxer>> {
         let file = FileSource::open(path)?;
         Self::open_auto_builtin(file)
     }
+
+    /// Opens a local file at `path` preferring hardware-accelerated decoders (e.g. Linux VA-API
+    /// when built with `--features vaapi`) and falling back cleanly to software decoders.
+    pub fn open_path_prefer_hw(path: impl AsRef<Path>) -> Result<Self> {
+        let mut registry = CodecRegistry::new();
+        #[cfg(all(feature = "vaapi", target_os = "linux"))]
+        media_codecs::register_vaapi_decoders(&mut registry);
+        register_builtin_decoders(&mut registry);
+        let file = FileSource::open(path)?;
+        let demuxer = open_demuxer(file)?;
+        Ok(Self::new_with_preference(demuxer, &registry, true))
+    }
 }
 
 impl<D: Demuxer> MediaSession<D> {
     /// Wraps an existing [`Demuxer`] and instantiates decoders from `registry`
     /// for every supported stream.
     pub fn new(demuxer: D, registry: &CodecRegistry) -> Self {
+        Self::new_with_preference(demuxer, registry, false)
+    }
+
+    /// Wraps an existing [`Demuxer`] and instantiates decoders from `registry`,
+    /// preferring hardware-accelerated backends when `prefer_hardware` is `true`.
+    pub fn new_with_preference(
+        demuxer: D,
+        registry: &CodecRegistry,
+        prefer_hardware: bool,
+    ) -> Self {
         let mut decoders = HashMap::new();
         let mut stream_order = Vec::new();
 
         for stream in &demuxer.media_info().streams {
             stream_order.push(stream.id);
-            if let Ok(decoder) = registry.create_decoder(&stream.codec) {
+            if let Ok(decoder) =
+                registry.create_decoder_with_preference(&stream.codec, prefer_hardware)
+            {
                 decoders.insert(stream.id, decoder);
             }
         }

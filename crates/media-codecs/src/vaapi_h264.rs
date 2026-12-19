@@ -38,6 +38,7 @@ const VA_PICTURE_H264_INVALID: u32 = 0x0000_0001;
 const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x0000_0008;
 
 const SURFACE_POOL_SIZE: usize = 17;
+const REORDER_DEPTH: usize = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -261,6 +262,9 @@ pub struct VaApiH264Decoder {
     pipeline: Option<GpuPipeline>,
     ref_slots: VecDeque<RefSlot>,
     next_surface_idx: usize,
+    prev_poc_msb: i32,
+    prev_poc_lsb: i32,
+    reorder_buf: Vec<(i32, VideoFrame)>,
     pending: VecDeque<VideoFrame>,
     flushed: bool,
     time_base: TimeBase,
@@ -315,6 +319,9 @@ impl VaApiH264Decoder {
             pipeline: None,
             ref_slots: VecDeque::new(),
             next_surface_idx: 0,
+            prev_poc_msb: 0,
+            prev_poc_lsb: 0,
+            reorder_buf: Vec::new(),
             pending: VecDeque::new(),
             flushed: false,
             time_base,
@@ -396,14 +403,15 @@ impl VaApiH264Decoder {
         let slice_data_bit_offset = 8 + u16::try_from(br.bit_position()).unwrap_or(0);
 
         if is_idr {
+            self.drain_reorder_buffer();
             self.ref_slots.clear();
+            self.prev_poc_msb = 0;
+            self.prev_poc_lsb = 0;
         }
 
         let surface_idx = self.next_surface_idx % SURFACE_POOL_SIZE;
         self.next_surface_idx = self.next_surface_idx.wrapping_add(1);
-        let poc = hdr
-            .pic_order_cnt_lsb
-            .map_or((hdr.frame_num as i32) * 2, |v| v as i32);
+        let poc = self.compute_poc(&sps, &hdr, is_idr, nal_ref_idc > 0);
 
         let refs_snapshot: Vec<RefSlot> = self.ref_slots.iter().copied().collect();
         let target_surface_id = {
@@ -444,16 +452,7 @@ impl VaApiH264Decoder {
                 disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc as u8,
                 ..VaSliceParameterBufferH264::default()
             };
-            for (idx, r) in refs_snapshot.iter().rev().take(32).enumerate() {
-                slice_param.ref_pic_list0[idx] = VaPictureH264 {
-                    picture_id: r.surface_id,
-                    frame_idx: r.frame_num,
-                    flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
-                    top_field_order_cnt: r.poc,
-                    bottom_field_order_cnt: r.poc,
-                    va_reserved: [0; VA_PADDING_LOW],
-                };
-            }
+            populate_ref_pic_lists(&refs_snapshot, poc, hdr.slice_type, &mut slice_param);
 
             let pic_buf = pipe.context.create_buffer(
                 VA_BUFFER_PICTURE_PARAMETER,
@@ -508,6 +507,82 @@ impl VaApiH264Decoder {
         }
 
         Ok(Some(target_surface_id.1))
+    }
+
+    #[allow(clippy::similar_names)]
+    fn compute_poc(
+        &mut self,
+        sps: &SequenceParameterSet,
+        hdr: &SliceHeader,
+        is_idr: bool,
+        is_ref: bool,
+    ) -> i32 {
+        if is_idr {
+            return 0;
+        }
+        if sps.pic_order_cnt_type == 0 {
+            let max_poc_lsb = 1_i32 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
+            let poc_lsb = hdr.pic_order_cnt_lsb.unwrap_or(0) as i32;
+            let poc_msb = if poc_lsb < self.prev_poc_lsb
+                && (self.prev_poc_lsb - poc_lsb) >= (max_poc_lsb / 2)
+            {
+                self.prev_poc_msb + max_poc_lsb
+            } else if poc_lsb > self.prev_poc_lsb
+                && (poc_lsb - self.prev_poc_lsb) > (max_poc_lsb / 2)
+            {
+                self.prev_poc_msb - max_poc_lsb
+            } else {
+                self.prev_poc_msb
+            };
+            if is_ref {
+                self.prev_poc_msb = poc_msb;
+                self.prev_poc_lsb = poc_lsb;
+            }
+            poc_msb + poc_lsb
+        } else {
+            (hdr.frame_num as i32) * 2
+        }
+    }
+
+    fn drain_reorder_buffer(&mut self) {
+        self.reorder_buf.sort_by_key(|(poc, _)| *poc);
+        for (_, frame) in self.reorder_buf.drain(..) {
+            self.pending.push_back(frame);
+        }
+    }
+}
+
+fn populate_ref_pic_lists(
+    refs: &[RefSlot],
+    curr_poc: i32,
+    slice_type: SliceType,
+    slice_param: &mut VaSliceParameterBufferH264,
+) {
+    let to_va_pic = |r: &RefSlot| VaPictureH264 {
+        picture_id: r.surface_id,
+        frame_idx: r.frame_num,
+        flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+        top_field_order_cnt: r.poc,
+        bottom_field_order_cnt: r.poc,
+        va_reserved: [0; VA_PADDING_LOW],
+    };
+
+    if matches!(slice_type, SliceType::B) {
+        let mut past: Vec<&RefSlot> = refs.iter().filter(|r| r.poc < curr_poc).collect();
+        past.sort_by_key(|a| std::cmp::Reverse(a.poc));
+        let mut future: Vec<&RefSlot> = refs.iter().filter(|r| r.poc >= curr_poc).collect();
+        future.sort_by_key(|r| r.poc);
+
+        for (l0_idx, r) in past.iter().chain(future.iter()).take(32).enumerate() {
+            slice_param.ref_pic_list0[l0_idx] = to_va_pic(r);
+        }
+        for (l1_idx, r) in future.iter().chain(past.iter()).take(32).enumerate() {
+            slice_param.ref_pic_list1[l1_idx] = to_va_pic(r);
+        }
+    } else {
+        for (idx, r) in refs.iter().rev().take(32).enumerate() {
+            slice_param.ref_pic_list0[idx] = to_va_pic(r);
+        }
     }
 }
 
@@ -592,7 +667,25 @@ impl Decoder for VaApiH264Decoder {
         };
         for nal in nals {
             if let Some(vf) = self.decode_slice_nal(nal, packet.pts, tb)? {
-                self.pending.push_back(vf);
+                let poc = if let Some(last) = self.ref_slots.back()
+                    && vf.info.is_keyframe
+                {
+                    last.poc
+                } else {
+                    self.prev_poc_msb + self.prev_poc_lsb
+                };
+                self.reorder_buf.push((poc, vf));
+                if self.reorder_buf.len() > REORDER_DEPTH {
+                    if let Some((min_idx, _)) = self
+                        .reorder_buf
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, (p, _))| *p)
+                    {
+                        let (_, frame) = self.reorder_buf.remove(min_idx);
+                        self.pending.push_back(frame);
+                    }
+                }
             }
         }
         Ok(())
@@ -610,12 +703,16 @@ impl Decoder for VaApiH264Decoder {
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.drain_reorder_buffer();
         self.flushed = true;
         Ok(())
     }
 
     fn reset(&mut self) {
         self.ref_slots.clear();
+        self.reorder_buf.clear();
+        self.prev_poc_msb = 0;
+        self.prev_poc_lsb = 0;
         self.pending.clear();
         self.flushed = false;
     }
@@ -663,6 +760,7 @@ mod tests {
 
         let mut hw = VaApiH264Decoder::new(&params).expect("hw dec");
         hw.send_packet(&pkt).expect("hw send");
+        hw.flush().expect("hw flush");
         let DecodedFrame::Video(hw_frame) = hw.receive_frame().expect("hw frame") else {
             panic!("expected video");
         };
