@@ -44,6 +44,101 @@ pub struct HardwareBackendInfo {
     pub encode_codecs: Vec<CodecId>,
 }
 
+/// Detailed VA-API render node capability descriptor on Linux.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaApiDeviceInfo {
+    /// DRM render node path (e.g. `/dev/dri/renderD128`).
+    pub device_path: String,
+    /// Optional driver version string reported by `vainfo`.
+    pub driver: Option<String>,
+    /// Video codecs with `VAEntrypointVLD` decode support.
+    pub decode_codecs: Vec<CodecId>,
+    /// Video codecs with `VAEntrypointEncSlice*` encode support.
+    pub encode_codecs: Vec<CodecId>,
+}
+
+/// Parses `vainfo` stdout/stderr text into `(driver, decode_codecs, encode_codecs)`.
+pub fn parse_vainfo_output(text: &str) -> (Option<String>, Vec<CodecId>, Vec<CodecId>) {
+    let mut driver = None;
+    let mut decode_codecs = Vec::new();
+    let mut encode_codecs = Vec::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("vainfo: Driver version:") {
+            let d = rest.trim();
+            if !d.is_empty() {
+                driver = Some(d.to_owned());
+            }
+            continue;
+        }
+        let Some((profile_raw, ep_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let profile = profile_raw.trim();
+        let ep = ep_raw.trim();
+        let codec = if profile.starts_with("VAProfileH264") {
+            Some(CodecId::H264)
+        } else if profile.starts_with("VAProfileHEVC") {
+            Some(CodecId::H265)
+        } else if profile.starts_with("VAProfileVP9") {
+            Some(CodecId::Vp9)
+        } else if profile.starts_with("VAProfileAV1") {
+            Some(CodecId::Av1)
+        } else {
+            None
+        };
+        let Some(codec_id) = codec else {
+            continue;
+        };
+        if ep == "VAEntrypointVLD" && !decode_codecs.contains(&codec_id) {
+            decode_codecs.push(codec_id);
+        } else if ep.starts_with("VAEntrypointEncSlice") && !encode_codecs.contains(&codec_id) {
+            encode_codecs.push(codec_id);
+        }
+    }
+
+    (driver, decode_codecs, encode_codecs)
+}
+
+/// Enumerates Linux DRM render nodes (`/dev/dri/renderD128..135`) and queries
+/// `vainfo` when installed to report accurate per-device decode/encode codecs.
+pub fn probe_vaapi_devices() -> Vec<VaApiDeviceInfo> {
+    let mut devices = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        for n in 128_u16..136 {
+            let device_path = format!("/dev/dri/renderD{n}");
+            if !std::path::Path::new(&device_path).exists() {
+                continue;
+            }
+            let (driver, decode_codecs, encode_codecs) = std::process::Command::new("vainfo")
+                .args(["--display", "drm", "--device", &device_path])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map_or_else(
+                    || (None, Vec::new(), Vec::new()),
+                    |out| {
+                        let combined = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        parse_vainfo_output(&combined)
+                    },
+                );
+            devices.push(VaApiDeviceInfo {
+                device_path,
+                driver,
+                decode_codecs,
+                encode_codecs,
+            });
+        }
+    }
+    devices
+}
+
 /// Probes the current host OS/devices for likely available hardware video acceleration backends.
 ///
 /// This probe is non-intrusive (no GPU context creation or FFI calls) and safe to call
@@ -55,14 +150,33 @@ pub fn probe_hardware_backends() -> Vec<HardwareBackendInfo> {
 
     #[cfg(target_os = "linux")]
     {
-        let has_dri_render =
-            (128_u16..136).any(|n| std::path::Path::new(&format!("/dev/dri/renderD{n}")).exists());
-        if has_dri_render {
+        let vaapi_devices = probe_vaapi_devices();
+        if !vaapi_devices.is_empty() {
+            let mut decode_codecs = Vec::new();
+            let mut encode_codecs = Vec::new();
+            for dev in &vaapi_devices {
+                for c in &dev.decode_codecs {
+                    if !decode_codecs.contains(c) {
+                        decode_codecs.push(c.clone());
+                    }
+                }
+                for c in &dev.encode_codecs {
+                    if !encode_codecs.contains(c) {
+                        encode_codecs.push(c.clone());
+                    }
+                }
+            }
+            if decode_codecs.is_empty() {
+                decode_codecs.clone_from(&common_decode);
+            }
+            if encode_codecs.is_empty() {
+                encode_codecs.clone_from(&common_encode);
+            }
             backends.push(HardwareBackendInfo {
                 kind: HardwareAccelKind::VaApi,
                 name: "Linux VA-API",
-                decode_codecs: common_decode.clone(),
-                encode_codecs: common_encode.clone(),
+                decode_codecs,
+                encode_codecs,
             });
         }
         if std::path::Path::new("/dev/nvidia0").exists() {
@@ -144,5 +258,24 @@ mod tests {
             .create_decoder_with_preference(&CodecParameters::new(CodecId::H264), true)
             .expect("falls back to builtin software H264 decoder");
         assert_eq!(dec.codec_id(), CodecId::H264);
+    }
+
+    #[test]
+    fn parse_vainfo_output_extracts_driver_and_lp_encode_profiles() {
+        let sample = "\
+vainfo: Driver version: Intel iHD driver - 24.1.0\n\
+      VAProfileH264Main               :\tVAEntrypointVLD\n\
+      VAProfileH264Main               :\tVAEntrypointEncSliceLP\n\
+      VAProfileHEVCMain               :\tVAEntrypointVLD\n\
+      VAProfileVP9Profile0            :\tVAEntrypointVLD\n\
+      VAProfileVP9Profile0            :\tVAEntrypointEncSliceLP\n\
+      VAProfileAV1Profile0            :\tVAEntrypointVLD\n";
+        let (driver, dec, enc) = parse_vainfo_output(sample);
+        assert_eq!(driver.as_deref(), Some("Intel iHD driver - 24.1.0"));
+        assert_eq!(
+            dec,
+            vec![CodecId::H264, CodecId::H265, CodecId::Vp9, CodecId::Av1]
+        );
+        assert_eq!(enc, vec![CodecId::H264, CodecId::Vp9]);
     }
 }

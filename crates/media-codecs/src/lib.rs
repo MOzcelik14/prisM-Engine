@@ -29,7 +29,10 @@ pub use encoder::Encoder;
 pub use flac::FlacDecoder;
 pub use flac_enc::{FlacEncoder, FlacEncoderConfig};
 pub use h264::{H264Encoder, H264EncoderConfig, register_builtin_decoders};
-pub use hw::{HardwareAccelKind, HardwareBackendInfo, probe_hardware_backends};
+pub use hw::{
+    HardwareAccelKind, HardwareBackendInfo, VaApiDeviceInfo, parse_vainfo_output,
+    probe_hardware_backends, probe_vaapi_devices,
+};
 pub use mp3::Mp3Decoder;
 pub use opus::OpusDecoder;
 pub use opus_enc::{OpusEncoder, OpusEncoderConfig};
