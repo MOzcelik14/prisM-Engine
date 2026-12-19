@@ -184,10 +184,10 @@ fn struct_as_bytes<T>(value: &T) -> &[u8] {
 }
 
 struct GpuPipeline {
-    // Field drop order matters: context & surfaces must drop before config, which drops before display.
-    context: VaApiContext<'static>,
-    surfaces: VaApiSurfaces<'static>,
-    config: VaApiConfig<'static>,
+    // Dropped explicitly in `Drop` in reverse dependency order before freeing `display`.
+    context: std::mem::ManuallyDrop<VaApiContext<'static>>,
+    surfaces: std::mem::ManuallyDrop<VaApiSurfaces<'static>>,
+    config: std::mem::ManuallyDrop<VaApiConfig<'static>>,
     display: *mut VaApiDisplay,
     width: u32,
     height: u32,
@@ -208,9 +208,9 @@ impl GpuPipeline {
         let surfaces = display.create_surfaces(coded_w, coded_h, SURFACE_POOL_SIZE)?;
         let context = VaApiContext::new(display, &config, coded_w, coded_h, &surfaces)?;
         Ok(Self {
-            context,
-            surfaces,
-            config,
+            context: std::mem::ManuallyDrop::new(context),
+            surfaces: std::mem::ManuallyDrop::new(surfaces),
+            config: std::mem::ManuallyDrop::new(config),
             display: dpy_ptr,
             width: coded_w,
             height: coded_h,
@@ -220,12 +220,30 @@ impl GpuPipeline {
 
 impl Drop for GpuPipeline {
     fn drop(&mut self) {
-        // `context`, `surfaces`, and `config` have already been declared BEFORE `display`,
-        // Wait: in Rust fields drop in declaration order! So we must drop them explicitly
-        // BEFORE freeing `self.display`.
-        // SAFETY: Fields are replaced/dropped manually below before `Box::from_raw(self.display)`.
-        let _ = (self.config.raw_id(), self.context.raw_id(), self.display);
+        // SAFETY: Reverse creation order guarantees `display` outlives context, surfaces, and config.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.context);
+            std::mem::ManuallyDrop::drop(&mut self.surfaces);
+            std::mem::ManuallyDrop::drop(&mut self.config);
+            drop(Box::from_raw(self.display));
+        }
     }
+}
+
+/// Registers the hardware-accelerated [`VaApiH264Decoder`] into `registry`.
+pub fn register_vaapi_decoders(registry: &mut crate::registry::CodecRegistry) {
+    registry.register_decoder(
+        crate::registry::CodecDescriptor {
+            codec_id: CodecId::H264,
+            implementation_name: "prism-vaapi-h264",
+            capabilities: crate::registry::CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: true,
+            },
+        },
+        Box::new(|params| Ok(Box::new(VaApiH264Decoder::new(params)?))),
+    );
 }
 
 #[derive(Clone, Copy)]

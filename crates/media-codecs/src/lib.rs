@@ -44,6 +44,8 @@ pub use pcm::{PcmDecoder, PcmEncoder};
 pub use registry::{
     CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory, EncoderFactory,
 };
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub use vaapi_h264::{VaApiH264Decoder, register_vaapi_decoders};
 pub use vorbis_alac::{AlacDecoder, VorbisDecoder};
 
 /// Registers built-in native encoders (`prism-h264-enc`, `prism-aac-enc`, `prism-pcm-enc`) into `registry`.
