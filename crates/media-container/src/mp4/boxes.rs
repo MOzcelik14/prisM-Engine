@@ -434,11 +434,11 @@ fn parse_stsd<S: MediaSource>(
                     break;
                 };
                 let child_end = child.end_offset().unwrap_or(entry_end).min(entry_end);
-                if &child.fourcc == b"avcC"
+                if matches!(&child.fourcc, b"avcC" | b"hvcC")
                     && let Some(payload_len) = child.payload_size()
                 {
                     let len = usize::try_from(payload_len).map_err(|_| {
-                        MediaError::InvalidData("avcC size overflows usize".to_owned())
+                        MediaError::InvalidData("codec config box size overflows usize".to_owned())
                     })?;
                     params.extra_data = reader.read_vec_bounded(len, MAX_METADATA_BOX_BYTES)?;
                 }

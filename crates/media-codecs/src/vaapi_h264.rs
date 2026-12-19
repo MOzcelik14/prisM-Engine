@@ -231,7 +231,8 @@ impl Drop for GpuPipeline {
     }
 }
 
-/// Registers the hardware-accelerated [`VaApiH264Decoder`] into `registry`.
+/// Registers the hardware-accelerated [`VaApiH264Decoder`] and
+/// [`crate::vaapi_hevc::VaApiHevcDecoder`] into `registry`.
 pub fn register_vaapi_decoders(registry: &mut crate::registry::CodecRegistry) {
     registry.register_decoder(
         crate::registry::CodecDescriptor {
@@ -244,6 +245,18 @@ pub fn register_vaapi_decoders(registry: &mut crate::registry::CodecRegistry) {
             },
         },
         Box::new(|params| Ok(Box::new(VaApiH264Decoder::new(params)?))),
+    );
+    registry.register_decoder(
+        crate::registry::CodecDescriptor {
+            codec_id: CodecId::H265,
+            implementation_name: "prism-vaapi-hevc",
+            capabilities: crate::registry::CodecCapabilities {
+                decode: true,
+                encode: false,
+                hardware_accelerated: true,
+            },
+        },
+        Box::new(|params| Ok(Box::new(crate::vaapi_hevc::VaApiHevcDecoder::new(params)?))),
     );
 }
 

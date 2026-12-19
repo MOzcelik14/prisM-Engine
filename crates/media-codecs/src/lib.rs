@@ -23,6 +23,8 @@ pub mod registry;
 pub mod vaapi;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi_h264;
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub mod vaapi_hevc;
 pub mod vorbis_alac;
 
 pub use aac::{AacDecoder, AacEncoder, AacEncoderConfig};
@@ -46,6 +48,8 @@ pub use registry::{
 };
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub use vaapi_h264::{VaApiH264Decoder, register_vaapi_decoders};
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub use vaapi_hevc::VaApiHevcDecoder;
 pub use vorbis_alac::{AlacDecoder, VorbisDecoder};
 
 /// Registers built-in native encoders (`prism-h264-enc`, `prism-aac-enc`, `prism-pcm-enc`) into `registry`.
