@@ -12,12 +12,16 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
 
-use media_core::{CodecId, MediaError, Result};
+use media_core::{CodecId, FrameInfo, MediaError, Result, TimeBase};
+use media_video::{PixelFormat, VideoFrame};
 
 type VaDisplay = *mut c_void;
 type VaStatus = c_int;
 type VaConfigId = c_uint;
+type VaContextId = c_uint;
 type VaSurfaceId = c_uint;
+type VaBufferId = c_uint;
+type VaImageId = c_uint;
 type VaProfile = c_int;
 type VaEntrypoint = c_int;
 
@@ -25,6 +29,55 @@ const VA_STATUS_SUCCESS: VaStatus = 0;
 
 /// Sentinel value returned by VA-API for invalid IDs (`VA_INVALID_ID`).
 pub const VA_INVALID_ID: u32 = u32::MAX;
+
+/// `VA_PROGRESSIVE` flag for `vaCreateContext`.
+pub const VA_PROGRESSIVE: c_int = 0x1;
+
+/// `VA_FOURCC_NV12` pixel format identifier.
+pub const VA_FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
+
+/// `VABufferType` constants used for hardware picture submission.
+pub const VA_BUFFER_PICTURE_PARAMETER: c_int = 0;
+/// `VAIQMatrixBufferType`.
+pub const VA_BUFFER_IQ_MATRIX: c_int = 1;
+/// `VASliceParameterBufferType`.
+pub const VA_BUFFER_SLICE_PARAMETER: c_int = 4;
+/// `VASliceDataBufferType`.
+pub const VA_BUFFER_SLICE_DATA: c_int = 5;
+
+const VA_PADDING_LOW: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VaImageFormat {
+    fourcc: u32,
+    byte_order: u32,
+    bits_per_pixel: u32,
+    depth: u32,
+    red_mask: u32,
+    green_mask: u32,
+    blue_mask: u32,
+    alpha_mask: u32,
+    va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VaImage {
+    image_id: VaImageId,
+    format: VaImageFormat,
+    buf: VaBufferId,
+    width: u16,
+    height: u16,
+    data_size: u32,
+    num_planes: u32,
+    pitches: [u32; 3],
+    offsets: [u32; 3],
+    num_palette_entries: i32,
+    entry_bytes: i32,
+    component_order: [i8; 4],
+    va_reserved: [u32; VA_PADDING_LOW],
+}
 
 /// `VA_RT_FORMAT_YUV420` (8-bit 4:2:0 planar / NV12).
 pub const VA_RT_FORMAT_YUV420: c_uint = 0x0000_0001;
@@ -107,6 +160,41 @@ unsafe extern "C" {
         surfaces: *mut VaSurfaceId,
         num_surfaces: c_int,
     ) -> VaStatus;
+    fn vaCreateContext(
+        dpy: VaDisplay,
+        config_id: VaConfigId,
+        picture_width: c_int,
+        picture_height: c_int,
+        flag: c_int,
+        render_targets: *mut VaSurfaceId,
+        num_render_targets: c_int,
+        context: *mut VaContextId,
+    ) -> VaStatus;
+    fn vaDestroyContext(dpy: VaDisplay, context: VaContextId) -> VaStatus;
+    fn vaCreateBuffer(
+        dpy: VaDisplay,
+        context: VaContextId,
+        buf_type: c_int,
+        size: c_uint,
+        num_elements: c_uint,
+        data: *const c_void,
+        buf_id: *mut VaBufferId,
+    ) -> VaStatus;
+    fn vaDestroyBuffer(dpy: VaDisplay, buffer_id: VaBufferId) -> VaStatus;
+    fn vaBeginPicture(dpy: VaDisplay, context: VaContextId, render_target: VaSurfaceId)
+    -> VaStatus;
+    fn vaRenderPicture(
+        dpy: VaDisplay,
+        context: VaContextId,
+        buffers: *mut VaBufferId,
+        num_buffers: c_int,
+    ) -> VaStatus;
+    fn vaEndPicture(dpy: VaDisplay, context: VaContextId) -> VaStatus;
+    fn vaSyncSurface(dpy: VaDisplay, render_target: VaSurfaceId) -> VaStatus;
+    fn vaDeriveImage(dpy: VaDisplay, surface: VaSurfaceId, image: *mut VaImage) -> VaStatus;
+    fn vaDestroyImage(dpy: VaDisplay, image: VaImageId) -> VaStatus;
+    fn vaMapBuffer(dpy: VaDisplay, buf_id: VaBufferId, pbuf: *mut *mut c_void) -> VaStatus;
+    fn vaUnmapBuffer(dpy: VaDisplay, buf_id: VaBufferId) -> VaStatus;
 }
 
 fn va_err(op: &str, status: VaStatus) -> MediaError {
@@ -398,6 +486,284 @@ impl Drop for VaApiSurfaces<'_> {
     }
 }
 
+/// Safe RAII wrapper around a VA-API `VAContextID` bound to a config and render targets.
+pub struct VaApiContext<'a> {
+    display: &'a VaApiDisplay,
+    context_id: VaContextId,
+}
+
+impl<'a> VaApiContext<'a> {
+    /// Creates a new VA-API decode/encode context for `config` and `surfaces`.
+    pub fn new(
+        display: &'a VaApiDisplay,
+        config: &VaApiConfig<'a>,
+        width: u32,
+        height: u32,
+        surfaces: &VaApiSurfaces<'a>,
+    ) -> Result<Self> {
+        let mut target_ids = surfaces.surfaces.clone();
+        let mut context_id: VaContextId = 0;
+        let w = c_int::try_from(width).unwrap_or(0);
+        let h = c_int::try_from(height).unwrap_or(0);
+        let n = c_int::try_from(target_ids.len()).unwrap_or(0);
+        // SAFETY: `display`, `config`, and `surfaces` are valid and live.
+        let status = unsafe {
+            vaCreateContext(
+                display.display,
+                config.config_id,
+                w,
+                h,
+                VA_PROGRESSIVE,
+                target_ids.as_mut_ptr(),
+                n,
+                &raw mut context_id,
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaCreateContext", status));
+        }
+        Ok(Self {
+            display,
+            context_id,
+        })
+    }
+
+    /// Returns the raw `VAContextID`.
+    pub const fn raw_id(&self) -> u32 {
+        self.context_id
+    }
+
+    /// Allocates and uploads a VA-API buffer (`buf_type`) initialized from `data`.
+    pub fn create_buffer(
+        &self,
+        buf_type: c_int,
+        element_size: usize,
+        num_elements: usize,
+        data: &[u8],
+    ) -> Result<VaApiBuffer<'a>> {
+        let mut buf_id: VaBufferId = 0;
+        let size_u32 = u32::try_from(element_size).unwrap_or(0);
+        let count_u32 = u32::try_from(num_elements).unwrap_or(0);
+        let data_ptr = if data.is_empty() {
+            ptr::null()
+        } else {
+            data.as_ptr().cast::<c_void>()
+        };
+        // SAFETY: `self.display` and `self.context_id` are valid; `data` is readable for upload.
+        let status = unsafe {
+            vaCreateBuffer(
+                self.display.display,
+                self.context_id,
+                buf_type,
+                size_u32,
+                count_u32,
+                data_ptr,
+                &raw mut buf_id,
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaCreateBuffer", status));
+        }
+        Ok(VaApiBuffer {
+            display: self.display,
+            buffer_id: buf_id,
+        })
+    }
+
+    /// Begins submitting decode/encode commands targeting `surface_id`.
+    pub fn begin_picture(&self, surface_id: u32) -> Result<()> {
+        // SAFETY: `self.display` and `self.context_id` are valid.
+        let status = unsafe { vaBeginPicture(self.display.display, self.context_id, surface_id) };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaBeginPicture", status));
+        }
+        Ok(())
+    }
+
+    /// Submits a slice of `VABufferID`s for the active picture.
+    pub fn render_buffers(&self, buffer_ids: &mut [u32]) -> Result<()> {
+        let count = c_int::try_from(buffer_ids.len()).unwrap_or(0);
+        // SAFETY: `buffer_ids` points to valid `VABufferID`s.
+        let status = unsafe {
+            vaRenderPicture(
+                self.display.display,
+                self.context_id,
+                buffer_ids.as_mut_ptr(),
+                count,
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaRenderPicture", status));
+        }
+        Ok(())
+    }
+
+    /// Finalizes command submission for the active picture.
+    pub fn end_picture(&self) -> Result<()> {
+        // SAFETY: `self.display` and `self.context_id` are valid.
+        let status = unsafe { vaEndPicture(self.display.display, self.context_id) };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaEndPicture", status));
+        }
+        Ok(())
+    }
+
+    /// Blocks until the GPU finishes rendering/decoding `surface_id`.
+    pub fn sync_surface(&self, surface_id: u32) -> Result<()> {
+        // SAFETY: `self.display` is valid and `surface_id` belongs to it.
+        let status = unsafe { vaSyncSurface(self.display.display, surface_id) };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaSyncSurface", status));
+        }
+        Ok(())
+    }
+
+    /// Derives a CPU-mappable [`VaApiImage`] from `surface_id` (`NV12` on Intel/AMD VA-API).
+    pub fn derive_image(&self, surface_id: u32) -> Result<VaApiImage<'a>> {
+        let mut image = VaImage::default();
+        // SAFETY: `image` is a writable `VAImage` matching libva 1.20 ABI.
+        let status = unsafe { vaDeriveImage(self.display.display, surface_id, &raw mut image) };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaDeriveImage", status));
+        }
+        Ok(VaApiImage {
+            display: self.display,
+            image,
+        })
+    }
+}
+
+impl Drop for VaApiContext<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.display` outlives `self` and `context_id` is valid.
+        let _ = unsafe { vaDestroyContext(self.display.display, self.context_id) };
+    }
+}
+
+/// Safe RAII wrapper around a VA-API `VABufferID`.
+pub struct VaApiBuffer<'a> {
+    display: &'a VaApiDisplay,
+    buffer_id: VaBufferId,
+}
+
+impl VaApiBuffer<'_> {
+    /// Returns the raw `VABufferID`.
+    pub const fn raw_id(&self) -> u32 {
+        self.buffer_id
+    }
+}
+
+impl Drop for VaApiBuffer<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.display` outlives `self` and `buffer_id` is valid.
+        let _ = unsafe { vaDestroyBuffer(self.display.display, self.buffer_id) };
+    }
+}
+
+/// Safe RAII wrapper around a derived `VAImage` for GPU-to-CPU frame readout.
+pub struct VaApiImage<'a> {
+    display: &'a VaApiDisplay,
+    image: VaImage,
+}
+
+impl VaApiImage<'_> {
+    /// Returns the image dimensions `(width, height)`.
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.image.width as u32, self.image.height as u32)
+    }
+
+    /// Returns the fourcc pixel format identifier (e.g. [`VA_FOURCC_NV12`]).
+    pub const fn fourcc(&self) -> u32 {
+        self.image.format.fourcc
+    }
+
+    /// Maps the underlying GPU image buffer and copies an `NV12` frame into a planar
+    /// [`PixelFormat::Yuv420p`] [`VideoFrame`].
+    #[allow(clippy::similar_names)]
+    pub fn read_yuv420p(&self, time_base: TimeBase) -> Result<VideoFrame> {
+        if self.image.format.fourcc != VA_FOURCC_NV12 {
+            return Err(MediaError::UnsupportedFormat(format!(
+                "unsupported VAImage fourcc: 0x{:08x}",
+                self.image.format.fourcc
+            )));
+        }
+        let width = u32::from(self.image.width);
+        let height = u32::from(self.image.height);
+        let mut raw_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `self.display` and `self.image.buf` are valid.
+        let status = unsafe { vaMapBuffer(self.display.display, self.image.buf, &raw mut raw_ptr) };
+        if status != VA_STATUS_SUCCESS || raw_ptr.is_null() {
+            return Err(va_err("vaMapBuffer", status));
+        }
+
+        let res = (|| -> Result<VideoFrame> {
+            let total_len = usize::try_from(self.image.data_size)
+                .map_err(|_| MediaError::InvalidData("VAImage data_size overflow".to_owned()))?;
+            // SAFETY: `raw_ptr` is mapped for `self.image.data_size` readable bytes until `vaUnmapBuffer`.
+            let src = unsafe { std::slice::from_raw_parts(raw_ptr.cast::<u8>(), total_len) };
+
+            let mut vf = VideoFrame::allocate(
+                width,
+                height,
+                PixelFormat::Yuv420p,
+                FrameInfo::new(time_base),
+            )?;
+            let w = width as usize;
+            let h = height as usize;
+            let cw = w.div_ceil(2);
+            let ch = h.div_ceil(2);
+            let y_pitch = self.image.pitches[0] as usize;
+            let uv_pitch = self.image.pitches[1] as usize;
+            let y_off = self.image.offsets[0] as usize;
+            let uv_off = self.image.offsets[1] as usize;
+
+            let planes = vf.buffer.planes_mut();
+            let (y_slice, uv_slices) = planes.split_at_mut(1);
+            let (u_slice, v_slice) = uv_slices.split_at_mut(1);
+            let dst_y_stride = y_slice[0].stride();
+            let dst_u_stride = u_slice[0].stride();
+            let dst_v_stride = v_slice[0].stride();
+
+            for row in 0..h {
+                let s_start = y_off + row * y_pitch;
+                let d_start = row * dst_y_stride;
+                let src_row = src
+                    .get(s_start..s_start + w)
+                    .ok_or_else(|| MediaError::InvalidData("VAImage Y plane OOB".to_owned()))?;
+                y_slice[0].data_mut()[d_start..d_start + w].copy_from_slice(src_row);
+            }
+
+            for row in 0..ch {
+                let s_start = uv_off + row * uv_pitch;
+                let du_start = row * dst_u_stride;
+                let dv_start = row * dst_v_stride;
+                let src_row = src
+                    .get(s_start..s_start + cw * 2)
+                    .ok_or_else(|| MediaError::InvalidData("VAImage UV plane OOB".to_owned()))?;
+                let u_data = u_slice[0].data_mut();
+                let v_data = v_slice[0].data_mut();
+                for col in 0..cw {
+                    u_data[du_start + col] = src_row[col * 2];
+                    v_data[dv_start + col] = src_row[col * 2 + 1];
+                }
+            }
+
+            Ok(vf)
+        })();
+
+        // SAFETY: Matches the successful `vaMapBuffer` above.
+        let _ = unsafe { vaUnmapBuffer(self.display.display, self.image.buf) };
+        res
+    }
+}
+
+impl Drop for VaApiImage<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.display` outlives `self` and `image_id` is valid.
+        let _ = unsafe { vaDestroyImage(self.display.display, self.image.image_id) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +792,18 @@ mod tests {
         let surfaces = dpy.create_surfaces(128, 128, 2).expect("create surfaces");
         assert_eq!(surfaces.ids().len(), 2);
         assert!(surfaces.ids().iter().all(|&id| id != VA_INVALID_ID));
+
+        let ctx = VaApiContext::new(&dpy, &cfg, 128, 128, &surfaces).expect("create context");
+        assert_ne!(ctx.raw_id(), VA_INVALID_ID);
+        let sid = surfaces.ids()[0];
+        ctx.sync_surface(sid).expect("sync_surface");
+
+        let img = ctx.derive_image(sid).expect("derive_image");
+        assert_eq!(img.dimensions(), (128, 128));
+        assert_eq!(img.fourcc(), VA_FOURCC_NV12);
+        let tb = TimeBase::new(1, 30).expect("tb");
+        let vf = img.read_yuv420p(tb).expect("read_yuv420p");
+        assert_eq!(vf.format, PixelFormat::Yuv420p);
+        assert_eq!((vf.width, vf.height), (128, 128));
     }
 }
