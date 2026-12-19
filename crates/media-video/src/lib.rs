@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod lut;
 pub mod pool;
 pub mod scale;
+pub mod stabilize;
 
 pub use color::{ColorRange, ColorSpace};
 pub use composite::{
@@ -25,3 +26,4 @@ pub use pool::{FramePool, PoolStats, PooledVideoFrame, VideoFramePool};
 pub use scale::{
     ScaleAlgorithm, scale_video_frame, scale_video_frame_into, scale_video_frame_pooled,
 };
+pub use stabilize::VideoStabilizer;
