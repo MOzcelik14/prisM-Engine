@@ -1,13 +1,13 @@
 //! High-level container export session (`MP4`/`MKV` `H.264`+`AAC-LC`, `WebM` `AV1`+`Opus`, and `WAV` `PCM`) with cancellation support.
 
 use std::fs::File;
-use std::io::{BufWriter, Seek, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use media_audio::AudioFrame;
 use media_codecs::{
-    AacEncoder, AacEncoderConfig, Av1Encoder, Av1EncoderConfig, DecodedFrame, Encoder, H264Encoder,
-    H264EncoderConfig, OpusEncoder, OpusEncoderConfig, PcmEncoder,
+    AacEncoder, AacEncoderConfig, Av1Encoder, Av1EncoderConfig, DecodedFrame, Encoder, FlacEncoder,
+    FlacEncoderConfig, H264Encoder, H264EncoderConfig, OpusEncoder, OpusEncoderConfig, PcmEncoder,
 };
 use media_container::{MkvMuxer, Mp4Muxer, Muxer, OggMuxer, WavMuxer, WebmMuxer};
 use media_core::{
@@ -588,5 +588,121 @@ impl<W: Write + Send> OggOpusExportSession<W> {
         }
         self.muxer.finalize()?;
         Ok(self.packets)
+    }
+}
+
+/// High-level lossless `.flac` audio export session encoding [`AudioFrame`]s via [`FlacEncoder`].
+pub struct FlacExportSession<W: Write + Seek + Send> {
+    writer: W,
+    encoder: FlacEncoder,
+    packets: u64,
+}
+
+impl FlacExportSession<BufWriter<File>> {
+    /// Opens a [`FlacExportSession`] writing native `.flac` output to `path`.
+    pub fn create(path: impl AsRef<Path>, sample_rate: u32, channels: u16) -> Result<Self> {
+        let file = File::create(path)?;
+        Self::new(BufWriter::new(file), sample_rate, channels)
+    }
+}
+
+impl<W: Write + Seek + Send> FlacExportSession<W> {
+    /// Creates a new [`FlacExportSession`] writing native `.flac` output to `writer`.
+    pub fn new(mut writer: W, sample_rate: u32, channels: u16) -> Result<Self> {
+        let encoder = FlacEncoder::new(FlacEncoderConfig::new(sample_rate, channels))?;
+        let header = encoder.stream_header();
+        writer.write_all(&header)?;
+        Ok(Self {
+            writer,
+            encoder,
+            packets: 0,
+        })
+    }
+
+    /// Encodes and writes an [`AudioFrame`] into the `.flac` stream.
+    pub fn push_audio(
+        &mut self,
+        frame: &AudioFrame,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
+        check_cancelled(cancel)?;
+        self.encoder
+            .send_frame(&DecodedFrame::Audio(frame.clone()))?;
+        self.drain_packets(cancel)
+    }
+
+    /// Flushes remaining audio, updates `STREAMINFO` in-place, and returns encoded frame count.
+    pub fn finish(mut self, cancel: Option<&CancellationToken>) -> Result<u64> {
+        check_cancelled(cancel)?;
+        self.encoder.flush()?;
+        self.drain_packets(cancel)?;
+        let streaminfo = self.encoder.streaminfo_block();
+        self.writer.seek(SeekFrom::Start(8))?;
+        self.writer.write_all(&streaminfo)?;
+        self.writer.flush()?;
+        Ok(self.packets)
+    }
+
+    fn drain_packets(&mut self, cancel: Option<&CancellationToken>) -> Result<()> {
+        loop {
+            check_cancelled(cancel)?;
+            match self.encoder.receive_packet() {
+                Ok(pkt) => {
+                    self.writer.write_all(&pkt.data)?;
+                    self.packets += 1;
+                }
+                Err(MediaError::NeedMoreData | MediaError::EndOfStream) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use media_audio::{ChannelLayout, SampleFormat, SampleLayout};
+    use media_core::FrameInfo;
+    use media_io::MemorySource;
+
+    use super::*;
+    use crate::session::MediaSession;
+
+    #[test]
+    fn flac_export_session_roundtrips_through_media_session() {
+        let mut cursor = Cursor::new(Vec::new());
+        let mut exp = FlacExportSession::new(&mut cursor, 48_000, 2).expect("flac session");
+        let tb = TimeBase::new(1, 48_000).expect("tb");
+        let mut af = AudioFrame::allocate(
+            48_000,
+            ChannelLayout::Stereo,
+            SampleFormat::I16,
+            SampleLayout::Interleaved,
+            2048,
+            FrameInfo::new(tb),
+        )
+        .expect("af");
+        if let Some(p) = af.buffer.planes_mut().get_mut(0) {
+            for (i, chunk) in p.chunks_exact_mut(4).enumerate() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let s = ((i * 37) as i16).to_ne_bytes();
+                chunk[0..2].copy_from_slice(&s);
+                chunk[2..4].copy_from_slice(&s);
+            }
+        }
+        exp.push_audio(&af, None).expect("push");
+        let count = exp.finish(None).expect("finish");
+        assert!(count >= 1);
+
+        let bytes = cursor.into_inner();
+        assert!(bytes.starts_with(b"fLaC"));
+        let mut session =
+            MediaSession::open_auto_builtin(MemorySource::from_vec(bytes)).expect("reopen flac");
+        let mut decoded = Vec::new();
+        while let Ok((_, DecodedFrame::Audio(out))) = session.next_frame() {
+            decoded.extend_from_slice(out.buffer.plane(0).expect("p"));
+        }
+        assert_eq!(decoded, af.buffer.plane(0).expect("orig"));
     }
 }

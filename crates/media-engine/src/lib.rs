@@ -20,8 +20,8 @@ pub use analysis::{
 pub use cancel::CancellationToken;
 pub use clock::{ClockSource, MediaClock, PlaybackState};
 pub use export::{
-    ExportConfig, ExportContainer, ExportSession, ExportStats, OggOpusExportSession,
-    WavExportSession,
+    ExportConfig, ExportContainer, ExportSession, ExportStats, FlacExportSession,
+    OggOpusExportSession, WavExportSession,
 };
 pub use remux::{
     RemuxContainer, RemuxOptions, RemuxStats, remux_path_to_mkv, remux_path_to_mp4,

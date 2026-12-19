@@ -11,6 +11,7 @@ pub mod bitwriter;
 pub mod decoder;
 pub mod encoder;
 pub mod flac;
+pub mod flac_enc;
 pub mod h264;
 pub mod hw;
 pub mod mp3;
@@ -26,6 +27,7 @@ pub use av1_enc::{Av1Encoder, Av1EncoderConfig};
 pub use decoder::{DecodedFrame, Decoder};
 pub use encoder::Encoder;
 pub use flac::FlacDecoder;
+pub use flac_enc::{FlacEncoder, FlacEncoderConfig};
 pub use h264::{H264Encoder, H264EncoderConfig, register_builtin_decoders};
 pub use hw::{HardwareAccelKind, HardwareBackendInfo, probe_hardware_backends};
 pub use mp3::Mp3Decoder;
@@ -98,5 +100,17 @@ pub fn register_builtin_encoders(registry: &mut CodecRegistry) {
             },
         },
         Box::new(|params| Ok(Box::new(OpusEncoder::from_codec_parameters(params)?))),
+    );
+    registry.register_encoder(
+        CodecDescriptor {
+            codec_id: media_core::CodecId::Flac,
+            implementation_name: "prism-flac-enc",
+            capabilities: CodecCapabilities {
+                decode: false,
+                encode: true,
+                hardware_accelerated: false,
+            },
+        },
+        Box::new(|params| Ok(Box::new(FlacEncoder::from_codec_parameters(params)?))),
     );
 }
