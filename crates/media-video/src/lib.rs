@@ -2,6 +2,7 @@
 //! for **prisM. Engine**.
 
 pub mod color;
+pub mod composite;
 pub mod convert;
 pub mod format;
 pub mod frame;
@@ -11,6 +12,10 @@ pub mod pool;
 pub mod scale;
 
 pub use color::{ColorRange, ColorSpace};
+pub use composite::{
+    BlendMode, TransitionKind, composite_rgba8, gaussian_blur_rgba8, render_transition_rgba8,
+    sharpen_rgba8,
+};
 pub use convert::{yuv420p_to_rgba8, yuv420p_to_rgba8_into, yuv420p_to_rgba8_pooled};
 pub use format::{ChromaSubsampling, PixelFormat};
 pub use frame::{PixelBuffer, Plane, VideoFrame};
