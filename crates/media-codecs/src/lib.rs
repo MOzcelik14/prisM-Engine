@@ -21,6 +21,8 @@ pub mod pcm;
 pub mod registry;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi;
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub mod vaapi_h264;
 pub mod vorbis_alac;
 
 pub use aac::{AacDecoder, AacEncoder, AacEncoderConfig};

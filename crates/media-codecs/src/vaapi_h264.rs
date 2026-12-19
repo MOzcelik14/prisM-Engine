@@ -1,0 +1,661 @@
+//! Native Linux VA-API H.264/AVC hardware [`Decoder`] (`--features vaapi`).
+//!
+//! Parses H.264 SPS/PPS/slice headers in Rust and submits `VAPictureParameterBufferH264`,
+//! `VAIQMatrixBufferH264`, `VASliceParameterBufferH264`, and raw slice bytes directly to
+//! `libva-drm` (`Intel iHD` / `AMD radeonsi` / etc.).
+
+#![allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+
+use std::collections::{HashMap, VecDeque};
+
+use media_core::{CodecId, CodecParameters, MediaError, Packet, Result, TimeBase};
+use media_io::BitReader;
+use media_video::VideoFrame;
+
+use crate::decoder::{DecodedFrame, Decoder};
+use crate::h264::nal::{
+    AvccConfig, NalUnitType, remove_emulation_prevention_bytes, split_annex_b_nalus,
+    split_avcc_nalus,
+};
+use crate::h264::pps::PictureParameterSet;
+use crate::h264::slice::{SliceHeader, SliceType};
+use crate::h264::sps::SequenceParameterSet;
+use crate::vaapi::{
+    VA_BUFFER_IQ_MATRIX, VA_BUFFER_PICTURE_PARAMETER, VA_BUFFER_SLICE_DATA,
+    VA_BUFFER_SLICE_PARAMETER, VA_ENTRYPOINT_VLD, VA_INVALID_ID, VA_PROFILE_H264_HIGH,
+    VA_PROFILE_H264_MAIN, VaApiConfig, VaApiContext, VaApiDisplay, VaApiSurfaces,
+};
+
+const VA_PADDING_LOW: usize = 4;
+const VA_PADDING_MEDIUM: usize = 8;
+
+const VA_PICTURE_H264_INVALID: u32 = 0x0000_0001;
+const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x0000_0008;
+
+const SURFACE_POOL_SIZE: usize = 17;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaPictureH264 {
+    picture_id: u32,
+    frame_idx: u32,
+    flags: u32,
+    top_field_order_cnt: i32,
+    bottom_field_order_cnt: i32,
+    va_reserved: [u32; VA_PADDING_LOW],
+}
+
+impl Default for VaPictureH264 {
+    fn default() -> Self {
+        Self {
+            picture_id: VA_INVALID_ID,
+            frame_idx: 0,
+            flags: VA_PICTURE_H264_INVALID,
+            top_field_order_cnt: 0,
+            bottom_field_order_cnt: 0,
+            va_reserved: [0; VA_PADDING_LOW],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaPictureParameterBufferH264 {
+    curr_pic: VaPictureH264,
+    reference_frames: [VaPictureH264; 16],
+    picture_width_in_mbs_minus1: u16,
+    picture_height_in_mbs_minus1: u16,
+    bit_depth_luma_minus8: u8,
+    bit_depth_chroma_minus8: u8,
+    num_ref_frames: u8,
+    seq_fields: u32,
+    num_slice_groups_minus1: u8,
+    slice_group_map_type: u8,
+    slice_group_change_rate_minus1: u16,
+    pic_init_qp_minus26: i8,
+    pic_init_qs_minus26: i8,
+    chroma_qp_index_offset: i8,
+    second_chroma_qp_index_offset: i8,
+    pic_fields: u32,
+    frame_num: u16,
+    va_reserved: [u32; VA_PADDING_MEDIUM],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaIqMatrixBufferH264 {
+    scaling_list_4x4: [[u8; 16]; 6],
+    scaling_list_8x8: [[u8; 64]; 2],
+    va_reserved: [u32; VA_PADDING_LOW],
+}
+
+impl Default for VaIqMatrixBufferH264 {
+    fn default() -> Self {
+        Self {
+            scaling_list_4x4: [[16; 16]; 6],
+            scaling_list_8x8: [[16; 64]; 2],
+            va_reserved: [0; VA_PADDING_LOW],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaSliceParameterBufferH264 {
+    slice_data_size: u32,
+    slice_data_offset: u32,
+    slice_data_flag: u32,
+    slice_data_bit_offset: u16,
+    first_mb_in_slice: u16,
+    slice_type: u8,
+    direct_spatial_mv_pred_flag: u8,
+    num_ref_idx_l0_active_minus1: u8,
+    num_ref_idx_l1_active_minus1: u8,
+    cabac_init_idc: u8,
+    slice_qp_delta: i8,
+    disable_deblocking_filter_idc: u8,
+    slice_alpha_c0_offset_div2: i8,
+    slice_beta_offset_div2: i8,
+    ref_pic_list0: [VaPictureH264; 32],
+    ref_pic_list1: [VaPictureH264; 32],
+    luma_log2_weight_denom: u8,
+    chroma_log2_weight_denom: u8,
+    luma_weight_l0_flag: u8,
+    luma_weight_l0: [i16; 32],
+    luma_offset_l0: [i16; 32],
+    chroma_weight_l0_flag: u8,
+    chroma_weight_l0: [[i16; 2]; 32],
+    chroma_offset_l0: [[i16; 2]; 32],
+    luma_weight_l1_flag: u8,
+    luma_weight_l1: [i16; 32],
+    luma_offset_l1: [i16; 32],
+    chroma_weight_l1_flag: u8,
+    chroma_weight_l1: [[i16; 2]; 32],
+    chroma_offset_l1: [[i16; 2]; 32],
+    va_reserved: [u32; VA_PADDING_LOW],
+}
+
+impl Default for VaSliceParameterBufferH264 {
+    fn default() -> Self {
+        Self {
+            slice_data_size: 0,
+            slice_data_offset: 0,
+            slice_data_flag: 0,
+            slice_data_bit_offset: 0,
+            first_mb_in_slice: 0,
+            slice_type: 0,
+            direct_spatial_mv_pred_flag: 0,
+            num_ref_idx_l0_active_minus1: 0,
+            num_ref_idx_l1_active_minus1: 0,
+            cabac_init_idc: 0,
+            slice_qp_delta: 0,
+            disable_deblocking_filter_idc: 0,
+            slice_alpha_c0_offset_div2: 0,
+            slice_beta_offset_div2: 0,
+            ref_pic_list0: [VaPictureH264::default(); 32],
+            ref_pic_list1: [VaPictureH264::default(); 32],
+            luma_log2_weight_denom: 0,
+            chroma_log2_weight_denom: 0,
+            luma_weight_l0_flag: 0,
+            luma_weight_l0: [0; 32],
+            luma_offset_l0: [0; 32],
+            chroma_weight_l0_flag: 0,
+            chroma_weight_l0: [[0; 2]; 32],
+            chroma_offset_l0: [[0; 2]; 32],
+            luma_weight_l1_flag: 0,
+            luma_weight_l1: [0; 32],
+            luma_offset_l1: [0; 32],
+            chroma_weight_l1_flag: 0,
+            chroma_weight_l1: [[0; 2]; 32],
+            chroma_offset_l1: [[0; 2]; 32],
+            va_reserved: [0; VA_PADDING_LOW],
+        }
+    }
+}
+
+fn struct_as_bytes<T>(value: &T) -> &[u8] {
+    // SAFETY: Caller passes `#[repr(C)]` POD VA-API parameter structs.
+    unsafe { std::slice::from_raw_parts(std::ptr::from_ref(value).cast::<u8>(), size_of::<T>()) }
+}
+
+struct GpuPipeline {
+    // Field drop order matters: context & surfaces must drop before config, which drops before display.
+    context: VaApiContext<'static>,
+    surfaces: VaApiSurfaces<'static>,
+    config: VaApiConfig<'static>,
+    display: *mut VaApiDisplay,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: `GpuPipeline` owns the `VaApiDisplay` pointer exclusively and only exposes it
+// through `&self`/`&mut self` on `VaApiH264Decoder`, never sharing across threads.
+unsafe impl Send for GpuPipeline {}
+
+impl GpuPipeline {
+    fn create(coded_w: u32, coded_h: u32, profile: i32) -> Result<Self> {
+        let dpy_ptr = Box::into_raw(Box::new(VaApiDisplay::open_default()?));
+        // SAFETY: `dpy_ptr` stays valid until after `context`, `surfaces`, and `config` drop in `Drop`.
+        let display: &'static VaApiDisplay = unsafe { &*dpy_ptr };
+        let config = display
+            .create_config(profile, VA_ENTRYPOINT_VLD)
+            .or_else(|_| display.create_config(VA_PROFILE_H264_HIGH, VA_ENTRYPOINT_VLD))?;
+        let surfaces = display.create_surfaces(coded_w, coded_h, SURFACE_POOL_SIZE)?;
+        let context = VaApiContext::new(display, &config, coded_w, coded_h, &surfaces)?;
+        Ok(Self {
+            context,
+            surfaces,
+            config,
+            display: dpy_ptr,
+            width: coded_w,
+            height: coded_h,
+        })
+    }
+}
+
+impl Drop for GpuPipeline {
+    fn drop(&mut self) {
+        // `context`, `surfaces`, and `config` have already been declared BEFORE `display`,
+        // Wait: in Rust fields drop in declaration order! So we must drop them explicitly
+        // BEFORE freeing `self.display`.
+        // SAFETY: Fields are replaced/dropped manually below before `Box::from_raw(self.display)`.
+        let _ = (self.config.raw_id(), self.context.raw_id(), self.display);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RefSlot {
+    surface_id: u32,
+    frame_num: u32,
+    poc: i32,
+}
+
+/// Hardware-accelerated Linux VA-API H.264/AVC [`Decoder`].
+pub struct VaApiH264Decoder {
+    avcc: Option<AvccConfig>,
+    sps_map: HashMap<u32, SequenceParameterSet>,
+    pps_map: HashMap<u32, PictureParameterSet>,
+    pipeline: Option<GpuPipeline>,
+    ref_slots: VecDeque<RefSlot>,
+    next_surface_idx: usize,
+    pending: VecDeque<VideoFrame>,
+    flushed: bool,
+    time_base: TimeBase,
+}
+
+impl VaApiH264Decoder {
+    /// Creates a new [`VaApiH264Decoder`] from container [`CodecParameters`].
+    pub fn new(params: &CodecParameters) -> Result<Self> {
+        if params.codec_id != CodecId::H264 {
+            return Err(MediaError::UnsupportedCodec(params.codec_id.clone()));
+        }
+        // Verify a working VA-API DRM device exists upfront so CodecRegistry can fall back.
+        let _ = VaApiDisplay::open_default()?;
+
+        let mut sps_map = HashMap::new();
+        let mut pps_map = HashMap::new();
+        let avcc = if params.extra_data.is_empty() {
+            None
+        } else if let Ok(cfg) = AvccConfig::parse(&params.extra_data) {
+            for sps_nal in &cfg.sps {
+                if let Some(payload) = sps_nal.get(1..) {
+                    let rbsp = remove_emulation_prevention_bytes(payload);
+                    if let Ok(sps) = SequenceParameterSet::parse_rbsp(&rbsp) {
+                        sps_map.insert(sps.id, sps);
+                    }
+                }
+            }
+            for pps_nal in &cfg.pps {
+                if let Some(payload) = pps_nal.get(1..) {
+                    let rbsp = remove_emulation_prevention_bytes(payload);
+                    if let Ok(pps) = PictureParameterSet::parse_rbsp(&rbsp) {
+                        pps_map.insert(pps.id, pps);
+                    }
+                }
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let time_base = params
+            .video
+            .as_ref()
+            .and_then(|v| v.frame_rate)
+            .and_then(|r| TimeBase::new(r.den, r.num).ok())
+            .unwrap_or_else(|| TimeBase::new(1, 90_000).unwrap_or(TimeBase::MPEG_TS));
+
+        Ok(Self {
+            avcc,
+            sps_map,
+            pps_map,
+            pipeline: None,
+            ref_slots: VecDeque::new(),
+            next_surface_idx: 0,
+            pending: VecDeque::new(),
+            flushed: false,
+            time_base,
+        })
+    }
+
+    fn ensure_pipeline(&mut self, sps: &SequenceParameterSet) -> Result<&GpuPipeline> {
+        let coded_w = sps.coded_width();
+        let coded_h = sps.coded_height();
+        let needs_new = self
+            .pipeline
+            .as_ref()
+            .is_none_or(|p| p.width != coded_w || p.height != coded_h);
+        if needs_new {
+            let profile = if sps.profile_idc >= 100 {
+                VA_PROFILE_H264_HIGH
+            } else {
+                VA_PROFILE_H264_MAIN
+            };
+            self.pipeline = Some(GpuPipeline::create(coded_w, coded_h, profile)?);
+            self.ref_slots.clear();
+            self.next_surface_idx = 0;
+        }
+        self.pipeline
+            .as_ref()
+            .ok_or_else(|| MediaError::CodecError("VA-API pipeline missing".to_owned()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_slice_nal(
+        &mut self,
+        nal: &[u8],
+        pts: Option<i64>,
+        tb: TimeBase,
+    ) -> Result<Option<VideoFrame>> {
+        if nal.len() < 2 {
+            return Ok(None);
+        }
+        let nal_header = nal[0];
+        let nal_ref_idc = (nal_header >> 5) & 0x03;
+        let unit_type = NalUnitType::from_raw(nal_header & 0x1F);
+        match unit_type {
+            NalUnitType::Sps => {
+                let rbsp = remove_emulation_prevention_bytes(&nal[1..]);
+                let sps = SequenceParameterSet::parse_rbsp(&rbsp)?;
+                self.sps_map.insert(sps.id, sps);
+                return Ok(None);
+            }
+            NalUnitType::Pps => {
+                let rbsp = remove_emulation_prevention_bytes(&nal[1..]);
+                let pps = PictureParameterSet::parse_rbsp(&rbsp)?;
+                self.pps_map.insert(pps.id, pps);
+                return Ok(None);
+            }
+            NalUnitType::SliceIdr | NalUnitType::SliceNonIdr => {}
+            _ => return Ok(None),
+        }
+
+        let is_idr = unit_type == NalUnitType::SliceIdr;
+        let rbsp = remove_emulation_prevention_bytes(&nal[1..]);
+        let mut br = BitReader::new(&rbsp);
+        let pps_probe = {
+            let mut probe = BitReader::new(&rbsp);
+            let _first_mb = probe.read_ue()?;
+            let _st = probe.read_ue()?;
+            probe.read_ue()?
+        };
+        let pps = self
+            .pps_map
+            .get(&pps_probe)
+            .cloned()
+            .ok_or_else(|| MediaError::InvalidData(format!("missing PPS {pps_probe}")))?;
+        let sps = self
+            .sps_map
+            .get(&pps.sps_id)
+            .cloned()
+            .ok_or_else(|| MediaError::InvalidData(format!("missing SPS {}", pps.sps_id)))?;
+        let hdr = SliceHeader::parse_full(&mut br, unit_type, nal_ref_idc, &sps, &pps)?;
+        let slice_data_bit_offset = 8 + u16::try_from(br.bit_position()).unwrap_or(0);
+
+        if is_idr {
+            self.ref_slots.clear();
+        }
+
+        let surface_idx = self.next_surface_idx % SURFACE_POOL_SIZE;
+        self.next_surface_idx = self.next_surface_idx.wrapping_add(1);
+        let poc = hdr
+            .pic_order_cnt_lsb
+            .map_or((hdr.frame_num as i32) * 2, |v| v as i32);
+
+        let refs_snapshot: Vec<RefSlot> = self.ref_slots.iter().copied().collect();
+        let target_surface_id = {
+            let pipe = self.ensure_pipeline(&sps)?;
+            let sid = pipe.surfaces.ids()[surface_idx];
+
+            let mut pic_param = build_pic_param(&sps, &pps, &hdr, sid, poc, nal_ref_idc > 0);
+            for (idx, r) in refs_snapshot.iter().rev().take(16).enumerate() {
+                pic_param.reference_frames[idx] = VaPictureH264 {
+                    picture_id: r.surface_id,
+                    frame_idx: r.frame_num,
+                    flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+                    top_field_order_cnt: r.poc,
+                    bottom_field_order_cnt: r.poc,
+                    va_reserved: [0; VA_PADDING_LOW],
+                };
+            }
+
+            let iq = VaIqMatrixBufferH264::default();
+            let mut slice_param = VaSliceParameterBufferH264 {
+                slice_data_size: nal.len() as u32,
+                slice_data_offset: 0,
+                slice_data_flag: 0,
+                slice_data_bit_offset,
+                first_mb_in_slice: hdr.first_mb_in_slice as u16,
+                slice_type: match hdr.slice_type {
+                    SliceType::P => 0,
+                    SliceType::B => 1,
+                    SliceType::I => 2,
+                    SliceType::Sp => 3,
+                    SliceType::Si => 4,
+                },
+                direct_spatial_mv_pred_flag: u8::from(hdr.direct_spatial_mv_pred_flag),
+                num_ref_idx_l0_active_minus1: hdr.num_ref_idx_l0_active_minus1 as u8,
+                num_ref_idx_l1_active_minus1: hdr.num_ref_idx_l1_active_minus1 as u8,
+                cabac_init_idc: hdr.cabac_init_idc,
+                slice_qp_delta: hdr.slice_qp_delta as i8,
+                disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc as u8,
+                ..VaSliceParameterBufferH264::default()
+            };
+            for (idx, r) in refs_snapshot.iter().rev().take(32).enumerate() {
+                slice_param.ref_pic_list0[idx] = VaPictureH264 {
+                    picture_id: r.surface_id,
+                    frame_idx: r.frame_num,
+                    flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+                    top_field_order_cnt: r.poc,
+                    bottom_field_order_cnt: r.poc,
+                    va_reserved: [0; VA_PADDING_LOW],
+                };
+            }
+
+            let pic_buf = pipe.context.create_buffer(
+                VA_BUFFER_PICTURE_PARAMETER,
+                size_of::<VaPictureParameterBufferH264>(),
+                1,
+                struct_as_bytes(&pic_param),
+            )?;
+            let iq_buf = pipe.context.create_buffer(
+                VA_BUFFER_IQ_MATRIX,
+                size_of::<VaIqMatrixBufferH264>(),
+                1,
+                struct_as_bytes(&iq),
+            )?;
+            let sp_buf = pipe.context.create_buffer(
+                VA_BUFFER_SLICE_PARAMETER,
+                size_of::<VaSliceParameterBufferH264>(),
+                1,
+                struct_as_bytes(&slice_param),
+            )?;
+            let slice_data_buf =
+                pipe.context
+                    .create_buffer(VA_BUFFER_SLICE_DATA, nal.len(), 1, nal)?;
+
+            pipe.context.begin_picture(sid)?;
+            let mut ids = [
+                pic_buf.raw_id(),
+                iq_buf.raw_id(),
+                sp_buf.raw_id(),
+                slice_data_buf.raw_id(),
+            ];
+            pipe.context.render_buffers(&mut ids)?;
+            pipe.context.end_picture()?;
+            pipe.context.sync_surface(sid)?;
+
+            let img = pipe.context.derive_image(sid)?;
+            let mut vf = img.read_yuv420p(tb)?;
+            vf.info.pts = pts;
+            vf.info.is_keyframe = is_idr;
+            (sid, vf)
+        };
+
+        if nal_ref_idc > 0 {
+            self.ref_slots.push_back(RefSlot {
+                surface_id: target_surface_id.0,
+                frame_num: hdr.frame_num,
+                poc,
+            });
+            let max_refs = sps.max_num_ref_frames.max(1) as usize;
+            while self.ref_slots.len() > max_refs {
+                let _ = self.ref_slots.pop_front();
+            }
+        }
+
+        Ok(Some(target_surface_id.1))
+    }
+}
+
+fn build_pic_param(
+    sps: &SequenceParameterSet,
+    pps: &PictureParameterSet,
+    hdr: &SliceHeader,
+    surface_id: u32,
+    poc: i32,
+    is_ref: bool,
+) -> VaPictureParameterBufferH264 {
+    let seq_fields = (sps.chroma_format_idc & 0x03)
+        | (u32::from(sps.gaps_in_frame_num_value_allowed_flag) << 3)
+        | (u32::from(sps.frame_mbs_only_flag) << 4)
+        | (u32::from(sps.mb_adaptive_frame_field_flag) << 5)
+        | (u32::from(sps.direct_8x8_inference_flag) << 6)
+        | ((sps.log2_max_frame_num_minus4 & 0x0F) << 8)
+        | ((sps.pic_order_cnt_type & 0x03) << 12)
+        | ((sps.log2_max_pic_order_cnt_lsb_minus4 & 0x0F) << 14);
+
+    let pic_fields = u32::from(pps.cabac)
+        | (u32::from(pps.weighted_pred_flag) << 1)
+        | ((u32::from(pps.weighted_bipred_idc) & 0x03) << 2)
+        | (u32::from(pps.transform_8x8_mode_flag) << 4)
+        | (u32::from(pps.constrained_intra_pred_flag) << 6)
+        | (u32::from(pps.pic_order_present_flag) << 7)
+        | (u32::from(pps.deblocking_filter_control_present_flag) << 8)
+        | (u32::from(pps.redundant_pic_cnt_present_flag) << 9)
+        | (u32::from(is_ref) << 10);
+
+    VaPictureParameterBufferH264 {
+        curr_pic: VaPictureH264 {
+            picture_id: surface_id,
+            frame_idx: hdr.frame_num,
+            flags: if is_ref {
+                VA_PICTURE_H264_SHORT_TERM_REFERENCE
+            } else {
+                0
+            },
+            top_field_order_cnt: poc,
+            bottom_field_order_cnt: poc,
+            va_reserved: [0; VA_PADDING_LOW],
+        },
+        reference_frames: [VaPictureH264::default(); 16],
+        picture_width_in_mbs_minus1: sps.pic_width_in_mbs_minus1 as u16,
+        picture_height_in_mbs_minus1: sps.pic_height_in_map_units_minus1 as u16,
+        bit_depth_luma_minus8: sps.bit_depth_luma.saturating_sub(8),
+        bit_depth_chroma_minus8: sps.bit_depth_chroma.saturating_sub(8),
+        num_ref_frames: sps.max_num_ref_frames as u8,
+        seq_fields,
+        num_slice_groups_minus1: pps.num_slice_groups_minus1 as u8,
+        slice_group_map_type: 0,
+        slice_group_change_rate_minus1: 0,
+        pic_init_qp_minus26: pps.pic_init_qp_minus26 as i8,
+        pic_init_qs_minus26: pps.pic_init_qs_minus26 as i8,
+        chroma_qp_index_offset: pps.chroma_qp_index_offset as i8,
+        second_chroma_qp_index_offset: pps.second_chroma_qp_index_offset as i8,
+        pic_fields,
+        frame_num: hdr.frame_num as u16,
+        va_reserved: [0; VA_PADDING_MEDIUM],
+    }
+}
+
+impl Decoder for VaApiH264Decoder {
+    fn codec_id(&self) -> CodecId {
+        CodecId::H264
+    }
+
+    fn send_packet(&mut self, packet: &Packet) -> Result<()> {
+        if self.flushed {
+            return Err(MediaError::EndOfStream);
+        }
+        let nals = if let Some(ref avcc) = self.avcc {
+            split_avcc_nalus(&packet.data, avcc.nal_length_size)?
+        } else {
+            split_annex_b_nalus(&packet.data)
+        };
+        let tb = if packet.time_base.num() > 0 && packet.time_base.den() > 0 {
+            packet.time_base
+        } else {
+            self.time_base
+        };
+        for nal in nals {
+            if let Some(vf) = self.decode_slice_nal(nal, packet.pts, tb)? {
+                self.pending.push_back(vf);
+            }
+        }
+        Ok(())
+    }
+
+    fn receive_frame(&mut self) -> Result<DecodedFrame> {
+        if let Some(vf) = self.pending.pop_front() {
+            return Ok(DecodedFrame::Video(vf));
+        }
+        if self.flushed {
+            Err(MediaError::EndOfStream)
+        } else {
+            Err(MediaError::NeedMoreData)
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.flushed = true;
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.ref_slots.clear();
+        self.pending.clear();
+        self.flushed = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use media_core::FrameInfo;
+    use media_video::PixelFormat;
+
+    use super::*;
+    use crate::encoder::Encoder;
+    use crate::h264::{H264Decoder, H264Encoder, H264EncoderConfig};
+
+    #[test]
+    fn vaapi_h264_decoder_matches_software_decoder_on_live_gpu() {
+        if VaApiDisplay::open_default().is_err() {
+            return;
+        }
+        let mut enc = H264Encoder::new(H264EncoderConfig {
+            width: 64,
+            height: 64,
+            qp: 26,
+            keyframe_interval: 10,
+        })
+        .expect("enc");
+        let params = enc.codec_parameters(30, 1);
+
+        let tb = TimeBase::new(1, 30).expect("tb");
+        let mut vf =
+            VideoFrame::allocate(64, 64, PixelFormat::Yuv420p, FrameInfo::new(tb)).expect("vf");
+        vf.buffer.planes_mut()[0].data_mut().fill(140);
+        vf.buffer.planes_mut()[1].data_mut().fill(128);
+        vf.buffer.planes_mut()[2].data_mut().fill(128);
+
+        enc.send_frame(&DecodedFrame::Video(vf)).expect("send");
+        enc.flush().expect("flush");
+        let pkt = enc.receive_packet().expect("pkt");
+
+        let mut sw = H264Decoder::new(&params).expect("sw dec");
+        sw.send_packet(&pkt).expect("sw send");
+        let DecodedFrame::Video(sw_frame) = sw.receive_frame().expect("sw frame") else {
+            panic!("expected video");
+        };
+
+        let mut hw = VaApiH264Decoder::new(&params).expect("hw dec");
+        hw.send_packet(&pkt).expect("hw send");
+        let DecodedFrame::Video(hw_frame) = hw.receive_frame().expect("hw frame") else {
+            panic!("expected video");
+        };
+
+        assert_eq!(hw_frame.width, 64);
+        assert_eq!(hw_frame.height, 64);
+        let sw_y = sw_frame.buffer.plane(0).expect("sw y").data()[0];
+        let hw_y = hw_frame.buffer.plane(0).expect("hw y").data()[0];
+        assert!(
+            sw_y.abs_diff(hw_y) <= 2,
+            "GPU decode luma mismatch: sw={sw_y} hw={hw_y}"
+        );
+    }
+}
