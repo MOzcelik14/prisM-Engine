@@ -74,7 +74,8 @@ Before enabling `prisM. Engine` behind `triM.`'s backend trait (strangler patter
 ## Phase 7 — Full Application Integration (In Progress)
 - [x] Initial `feat/prism-engine-integration` branch opened and verified for **triM.** (`trim-media` native probe + frame decode + continuous forward playback with FFmpeg fallback); **prisM. Engine** focuses strictly on video/media editing and conversion apps like **triM.** (dedicated DAWs like **steM.** and photo editors like **beaM.** are out of scope)
 - [x] Migrated **triM.** H.264/AAC/MP4/MKV/WAV/Opus/AV1 paths to **prisM. Engine** (`ThumbnailGenerator`, `WaveformGenerator`, `trim-export` via `ExportSession` / `MkvMuxer` / `WavExportSession`, `proxy.rs`, and `PersistentSeekDecoder`) with FFmpeg fallback for unsupported formats
-- [x] `CabacMbState` reuse, DPB frame pooling (`drain_frames` + `apply_mmco` + IDR recycling), pure-Rust `OpusDecoder`, `Av1Decoder` (`rav1d`), and `MkvMuxer`/`WavMuxer`
-- [ ] Further H.264 decode/encode speedup (SIMD `deblock`/`idct`, P-frame/CABAC encoding) and hardware-accelerated backends via `CodecRegistry` (and `media-ffi` where justified) for non-H.264/4K streams
+- [x] `CabacMbState` reuse, DPB frame pooling (`drain_frames` + `apply_mmco` + IDR recycling), pure-Rust `OpusDecoder`/`OpusEncoder`, `Av1Decoder` (`rav1d` auto-threaded) / `Av1Encoder` (`rav1e`), `FlacEncoder` + `FlacExportSession`, `MkvMuxer`/`WebmMuxer`/`OggMuxer`/`WavMuxer`, and `MP4` fast-start (`moov`-before-`mdat`)
+- [x] `H264Encoder` Baseline P-slice + half-pel motion estimation, SIMD-friendly SAD fast-paths, `hw.rs` hardware backend probe + `CodecRegistry` preference, `MediaSession::extract_thumbnail_strip` / `extract_waveform`, keyframe-aligned `remux_with_options`, `EbuR128Meter` + `SoftLimiter`, `CubeLut3d` + `Lanczos3`, and RGBA8 compositing/transitions (`composite_rgba8`, `render_transition_rgba8`)
+- [ ] Direct zero-subprocess GPU decode/encode backends (VA-API / NVDEC / Vulkan Video) via `CodecRegistry` (and `media-ffi` where justified) for 4K+ real-time editing
 
 **Exit Criteria:** **triM.** runs end-to-end editing workflows on supported formats with zero runtime FFmpeg dependency.
