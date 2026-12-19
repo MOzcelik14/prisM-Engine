@@ -11,6 +11,7 @@ pub mod mp4;
 pub mod muxer;
 pub mod ogg;
 pub mod probe;
+pub mod subtitle;
 pub mod wav;
 
 pub use demuxer::{Demuxer, SeekMode};
@@ -24,4 +25,5 @@ pub use probe::{
     ProbeConfidence, ProbeResult, open_demuxer, probe_container, probe_flac, probe_mkv, probe_mp3,
     probe_mp4, probe_ogg, probe_wav,
 };
+pub use subtitle::{SubtitleCue, SubtitleTrack};
 pub use wav::{WavDemuxer, WavMuxer};
