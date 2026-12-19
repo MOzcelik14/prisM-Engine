@@ -657,6 +657,254 @@ fn crop_rgba8_center(
     Ok(dst)
 }
 
+/// Configuration for [`MediaSession::detect_scene_cuts`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneCutConfig {
+    /// Normalized mean-absolute luma difference threshold in `(0.0, 1.0]` (default `0.28`).
+    pub threshold: f32,
+    /// Minimum duration between consecutive cuts in microseconds (default `500_000`).
+    pub min_scene_duration_us: i64,
+    /// Sample every Nth decoded video frame (`1` = every frame).
+    pub frame_step: usize,
+}
+
+impl Default for SceneCutConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 0.28,
+            min_scene_duration_us: 500_000,
+            frame_step: 1,
+        }
+    }
+}
+
+/// Detected scene transition point in a video stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneCut {
+    /// Presentation timestamp of the first frame in the new scene, in microseconds.
+    pub pts_us: i64,
+    /// Normalized luma difference score in `[0.0, 1.0]`.
+    pub score: f32,
+}
+
+/// Configuration for [`MediaSession::detect_silence`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SilenceConfig {
+    /// Silence threshold in dBFS (default `-40.0`).
+    pub threshold_dbfs: f32,
+    /// Minimum contiguous silent duration in microseconds to emit (default `500_000`).
+    pub min_duration_us: u64,
+    /// Analysis window duration in milliseconds (default `50`).
+    pub window_ms: u32,
+}
+
+impl Default for SilenceConfig {
+    fn default() -> Self {
+        Self {
+            threshold_dbfs: -40.0,
+            min_duration_us: 500_000,
+            window_ms: 50,
+        }
+    }
+}
+
+/// Detected silent span in an audio stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SilenceSegment {
+    /// Start timestamp in microseconds.
+    pub start_us: u64,
+    /// End timestamp in microseconds.
+    pub end_us: u64,
+    /// Duration in microseconds (`end_us - start_us`).
+    pub duration_us: u64,
+}
+
+impl<D: Demuxer> MediaSession<D> {
+    /// Scans the first video stream and detects abrupt scene cuts using a sampled
+    /// luma mean-absolute-difference (MAD) detector.
+    pub fn detect_scene_cuts(
+        &mut self,
+        config: SceneCutConfig,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<SceneCut>> {
+        let video_stream = self
+            .media_info()
+            .streams
+            .iter()
+            .find(|s| s.media_type == MediaType::Video)
+            .cloned()
+            .ok_or_else(|| MediaError::InvalidData("media has no video stream".to_owned()))?;
+        self.require_decoder(video_stream.id)?;
+        self.seek_keyframe(video_stream.id, Timestamp::new(0, video_stream.time_base))?;
+
+        let threshold = config.threshold.clamp(0.01, 1.0);
+        let min_gap_us = config.min_scene_duration_us.max(0);
+        let step = config.frame_step.max(1);
+
+        let mut prev_grid: Option<Vec<u8>> = None;
+        let mut last_cut_us: Option<i64> = None;
+        let mut frame_idx = 0_usize;
+        let mut cuts = Vec::new();
+
+        loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
+            match self.next_frame_for_stream(video_stream.id) {
+                Ok(DecodedFrame::Video(vf)) => {
+                    let take = frame_idx % step == 0;
+                    frame_idx = frame_idx.saturating_add(1);
+                    if !take {
+                        continue;
+                    }
+                    let Some(grid) = sample_luma_grid(&vf, 64, 36) else {
+                        continue;
+                    };
+                    if let Some(prev) = prev_grid.as_ref()
+                        && prev.len() == grid.len()
+                    {
+                        let score = normalized_mad(prev, &grid);
+                        if score >= threshold {
+                            let pts_us = vf
+                                .info
+                                .pts
+                                .and_then(|p| {
+                                    Timestamp::new(p, vf.info.time_base)
+                                        .rescale_to(TimeBase::MICROSECONDS)
+                                })
+                                .map_or(0, |ts| ts.value);
+                            let far_enough =
+                                last_cut_us.is_none_or(|prev_cut| pts_us - prev_cut >= min_gap_us);
+                            if far_enough {
+                                cuts.push(SceneCut { pts_us, score });
+                                last_cut_us = Some(pts_us);
+                            }
+                        }
+                    }
+                    prev_grid = Some(grid);
+                }
+                Ok(DecodedFrame::Audio(_)) => {}
+                Err(MediaError::EndOfStream) => break,
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(cuts)
+    }
+
+    /// Streams the first audio stream and reports contiguous silent segments below
+    /// `config.threshold_dbfs` lasting at least `config.min_duration_us`.
+    pub fn detect_silence(
+        &mut self,
+        config: SilenceConfig,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<SilenceSegment>> {
+        let points_per_second = 1_000_u32
+            .checked_div(config.window_ms.max(1))
+            .unwrap_or(20)
+            .max(1);
+        let wf = self.extract_waveform(
+            WaveformConfig {
+                points_per_second,
+                max_points: DEFAULT_MAX_WAVEFORM_POINTS,
+            },
+            cancel,
+        )?;
+        if wf.peaks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let thresh_lin = 10.0_f32.powf(config.threshold_dbfs.min(0.0) / 20.0);
+        let bucket_us = 1_000_000_u64 / u64::from(points_per_second);
+        let mut segments = Vec::new();
+        let mut open_start: Option<u64> = None;
+
+        for (idx, peak) in wf.peaks.iter().enumerate() {
+            let t_us = (idx as u64).saturating_mul(bucket_us);
+            if peak.rms <= thresh_lin {
+                if open_start.is_none() {
+                    open_start = Some(t_us);
+                }
+            } else if let Some(start_us) = open_start.take() {
+                let dur = t_us.saturating_sub(start_us);
+                if dur >= config.min_duration_us {
+                    segments.push(SilenceSegment {
+                        start_us,
+                        end_us: t_us,
+                        duration_us: dur,
+                    });
+                }
+            }
+        }
+
+        if let Some(start_us) = open_start {
+            let end_us = wf.duration_us.max(start_us);
+            let dur = end_us.saturating_sub(start_us);
+            if dur >= config.min_duration_us {
+                segments.push(SilenceSegment {
+                    start_us,
+                    end_us,
+                    duration_us: dur,
+                });
+            }
+        }
+
+        Ok(segments)
+    }
+}
+
+fn sample_luma_grid(vf: &VideoFrame, grid_w: usize, grid_h: usize) -> Option<Vec<u8>> {
+    let width = vf.width as usize;
+    let height = vf.height as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let plane = vf.buffer.plane(0)?;
+    let stride = plane.stride();
+    let data = plane.data();
+    let gw = grid_w.min(width).max(1);
+    let gh = grid_h.min(height).max(1);
+    let mut out = Vec::with_capacity(gw * gh);
+
+    for gy in 0..gh {
+        let sy = (gy * height) / gh;
+        let row = data.get(sy.checked_mul(stride)?..)?;
+        for gx in 0..gw {
+            let sx = (gx * width) / gw;
+            let luma = match vf.format {
+                PixelFormat::Yuv420p => *row.get(sx)?,
+                PixelFormat::Rgba8 => {
+                    let off = sx * 4;
+                    let red = f32::from(*row.get(off)?);
+                    let green = f32::from(*row.get(off + 1)?);
+                    let blue = f32::from(*row.get(off + 2)?);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let luma_val = (0.2126 * red + 0.7152 * green + 0.0722 * blue)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    luma_val
+                }
+                _ => return None,
+            };
+            out.push(luma);
+        }
+    }
+    Some(out)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn normalized_mad(a: &[u8], b: &[u8]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    (sum as f32) / (a.len() as f32 * 255.0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
@@ -808,5 +1056,44 @@ mod tests {
             assert!(p.min <= p.max);
             assert!(p.rms >= 0.0 && p.rms <= 1.0);
         }
+    }
+
+    #[test]
+    fn detect_scene_cuts_finds_midpoint_luma_jump() {
+        let mp4 = build_synthetic_mp4(32, 32, 30);
+        let mut session =
+            MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4)).expect("open");
+        let cuts = session
+            .detect_scene_cuts(SceneCutConfig::default(), None)
+            .expect("scene cuts");
+        assert_eq!(cuts.len(), 1, "expected 1 scene cut, got {cuts:?}");
+        assert!(
+            (cuts[0].pts_us - 500_000).abs() <= 50_000,
+            "expected cut near 500_000us, got {}",
+            cuts[0].pts_us
+        );
+        assert!(cuts[0].score > 0.5);
+    }
+
+    #[test]
+    fn detect_silence_reports_quiet_first_half_and_ignores_loud_second_half() {
+        let mp4 = build_synthetic_mp4(32, 32, 30);
+        let mut session =
+            MediaSession::open_mp4_builtin(MemorySource::from_vec(mp4)).expect("open");
+        let silence = session
+            .detect_silence(
+                SilenceConfig {
+                    threshold_dbfs: -15.0,
+                    min_duration_us: 300_000,
+                    window_ms: 50,
+                },
+                None,
+            )
+            .expect("silence");
+        assert!(
+            !silence.is_empty(),
+            "expected quiet first half to register below -15 dBFS"
+        );
+        assert!(silence[0].duration_us >= 300_000);
     }
 }

@@ -13,8 +13,8 @@ pub mod session;
 pub mod sync;
 
 pub use analysis::{
-    MAX_THUMBNAIL_DIM, ThumbnailConfig, ThumbnailFrame, ThumbnailSeekMode, WaveformConfig,
-    WaveformData, WaveformPeak,
+    MAX_THUMBNAIL_DIM, SceneCut, SceneCutConfig, SilenceConfig, SilenceSegment, ThumbnailConfig,
+    ThumbnailFrame, ThumbnailSeekMode, WaveformConfig, WaveformData, WaveformPeak,
 };
 
 pub use cancel::CancellationToken;
