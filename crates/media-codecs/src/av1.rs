@@ -52,7 +52,9 @@ impl Av1Decoder {
         let rc = unsafe {
             dav1d_default_settings(NonNull::new_unchecked(settings.as_mut_ptr()));
             let mut settings = settings.assume_init();
-            settings.n_threads = 1;
+            // `0` lets rav1d auto-detect available CPU cores for parallel tile/frame decoding,
+            // while `max_frame_delay = 1` keeps frame-accurate seeking latency low.
+            settings.n_threads = 0;
             settings.max_frame_delay = 1;
             dav1d_open(
                 Some(NonNull::from(&mut ctx)),

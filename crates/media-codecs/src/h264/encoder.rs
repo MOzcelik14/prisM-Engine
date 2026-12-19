@@ -1447,16 +1447,44 @@ fn sad_and_max_luma_16x16(
     let ref_h = (ref_y.len() / ref_stride.max(1)) as isize;
     let base_x = (mb_x * 16) as isize;
     let base_y = (mb_y * 16) as isize;
+    let rx0 = base_x + dx;
+    let ry0 = base_y + dy;
+
+    if mb_x * 16 + 16 <= w
+        && mb_y * 16 + 16 <= h
+        && rx0 >= 0
+        && ry0 >= 0
+        && rx0 + 16 <= ref_w
+        && ry0 + 16 <= ref_h
+    {
+        let sx = mb_x * 16;
+        let sy = mb_y * 16;
+        let ux = rx0 as usize;
+        let uy = ry0 as usize;
+        let mut sad = 0_u32;
+        let mut max_diff = 0_u32;
+        for r in 0..16_usize {
+            let s_row = &src_y[(sy + r) * src_stride + sx..(sy + r) * src_stride + sx + 16];
+            let r_row = &ref_y[(uy + r) * ref_stride + ux..(uy + r) * ref_stride + ux + 16];
+            for (&a, &b) in s_row.iter().zip(r_row.iter()) {
+                let diff = u32::from(a.abs_diff(b));
+                sad += diff;
+                max_diff = max_diff.max(diff);
+            }
+        }
+        return (sad, max_diff);
+    }
+
     let mut sad = 0_u32;
     let mut max_diff = 0_u32;
     for r in 0..16_usize {
         let sy = (mb_y * 16 + r).min(h - 1);
-        let ry = (base_y + r as isize + dy).clamp(0, ref_h - 1) as usize;
+        let ry = (ry0 + r as isize).clamp(0, ref_h - 1) as usize;
         let src_row = &src_y[sy * src_stride..];
         let ref_row = &ref_y[ry * ref_stride..];
         for c in 0..16_usize {
             let sx = (mb_x * 16 + c).min(w - 1);
-            let rx = (base_x + c as isize + dx).clamp(0, ref_w - 1) as usize;
+            let rx = (rx0 + c as isize).clamp(0, ref_w - 1) as usize;
             let diff = src_row[sx].abs_diff(ref_row[rx]);
             sad += u32::from(diff);
             max_diff = max_diff.max(u32::from(diff));
@@ -1474,6 +1502,18 @@ fn sad_luma_dc_16x16(
     mb_y: usize,
     dc: u8,
 ) -> u32 {
+    if mb_x * 16 + 16 <= w && mb_y * 16 + 16 <= h {
+        let sx = mb_x * 16;
+        let sy = mb_y * 16;
+        let mut sad = 0_u32;
+        for r in 0..16_usize {
+            let s_row = &src_y[(sy + r) * src_stride + sx..(sy + r) * src_stride + sx + 16];
+            for &a in s_row {
+                sad += u32::from(a.abs_diff(dc));
+            }
+        }
+        return sad;
+    }
     let mut sad = 0_u32;
     for r in 0..16_usize {
         let sy = (mb_y * 16 + r).min(h - 1);
@@ -1522,6 +1562,20 @@ fn sad_and_max_luma_qpel(
     );
     let mut sad = 0_u32;
     let mut max_diff = 0_u32;
+    if mb_x * 16 + 16 <= w && mb_y * 16 + 16 <= h {
+        let sx = mb_x * 16;
+        let sy = mb_y * 16;
+        for r in 0..16_usize {
+            let s_row = &src_y[(sy + r) * src_stride + sx..(sy + r) * src_stride + sx + 16];
+            let p_row = &pred[r * 16..r * 16 + 16];
+            for (&a, &b) in s_row.iter().zip(p_row.iter()) {
+                let diff = u32::from(a.abs_diff(b));
+                sad += diff;
+                max_diff = max_diff.max(diff);
+            }
+        }
+        return (sad, max_diff);
+    }
     for r in 0..16_usize {
         let sy = (mb_y * 16 + r).min(h - 1);
         let src_row = &src_y[sy * src_stride..];
