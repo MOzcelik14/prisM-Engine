@@ -884,12 +884,12 @@ fn parse_pred_weight_table(
             out.luma_offset_l0[i] = br.read_se()? as i8;
         }
         if chroma_w0_flag[i] {
+            let denom = chroma_log2_wd.clamp(0, 7);
             for c in 0..2 {
                 out.delta_chroma_weight_l0[i][c] = br.read_se()? as i8;
                 let delta_off = br.read_se()?;
-                let off = 128 + delta_off
-                    - ((128 * i32::from(out.delta_chroma_weight_l0[i][c]))
-                        >> chroma_log2_wd.clamp(0, 7));
+                let chroma_weight = (1i32 << denom) + i32::from(out.delta_chroma_weight_l0[i][c]);
+                let off = 128 + delta_off - ((128 * chroma_weight) >> denom);
                 out.chroma_offset_l0[i][c] = off.clamp(-128, 127) as i8;
             }
         }
@@ -912,12 +912,13 @@ fn parse_pred_weight_table(
                 out.luma_offset_l1[i] = br.read_se()? as i8;
             }
             if chroma_w1_flag[i] {
+                let denom = chroma_log2_wd.clamp(0, 7);
                 for c in 0..2 {
                     out.delta_chroma_weight_l1[i][c] = br.read_se()? as i8;
                     let delta_off = br.read_se()?;
-                    let off = 128 + delta_off
-                        - ((128 * i32::from(out.delta_chroma_weight_l1[i][c]))
-                            >> chroma_log2_wd.clamp(0, 7));
+                    let chroma_weight =
+                        (1i32 << denom) + i32::from(out.delta_chroma_weight_l1[i][c]);
+                    let off = 128 + delta_off - ((128 * chroma_weight) >> denom);
                     out.chroma_offset_l1[i][c] = off.clamp(-128, 127) as i8;
                 }
             }
