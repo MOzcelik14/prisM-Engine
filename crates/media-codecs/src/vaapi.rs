@@ -44,6 +44,41 @@ pub const VA_BUFFER_IQ_MATRIX: c_int = 1;
 pub const VA_BUFFER_SLICE_PARAMETER: c_int = 4;
 /// `VASliceDataBufferType`.
 pub const VA_BUFFER_SLICE_DATA: c_int = 5;
+/// `VAEncCodedBufferType`.
+pub const VA_BUFFER_ENC_CODED: c_int = 21;
+/// `VAEncSequenceParameterBufferType`.
+pub const VA_BUFFER_ENC_SEQUENCE_PARAMETER: c_int = 22;
+/// `VAEncPictureParameterBufferType`.
+pub const VA_BUFFER_ENC_PICTURE_PARAMETER: c_int = 23;
+/// `VAEncSliceParameterBufferType`.
+pub const VA_BUFFER_ENC_SLICE_PARAMETER: c_int = 24;
+/// `VAEncPackedHeaderParameterBufferType`.
+pub const VA_BUFFER_ENC_PACKED_HEADER_PARAMETER: c_int = 25;
+/// `VAEncPackedHeaderDataBufferType`.
+pub const VA_BUFFER_ENC_PACKED_HEADER_DATA: c_int = 26;
+/// `VAEncMiscParameterBufferType`.
+pub const VA_BUFFER_ENC_MISC_PARAMETER: c_int = 27;
+
+/// `VAConfigAttribRTFormat`.
+pub const VA_CONFIG_ATTRIB_RT_FORMAT: c_int = 0;
+/// `VAConfigAttribRateControl`.
+pub const VA_CONFIG_ATTRIB_RATE_CONTROL: c_int = 5;
+/// `VAConfigAttribEncPackedHeaders`.
+pub const VA_CONFIG_ATTRIB_ENC_PACKED_HEADERS: c_int = 10;
+
+/// `VA_RC_CBR`.
+pub const VA_RC_CBR: c_uint = 2;
+/// `VA_RC_VBR`.
+pub const VA_RC_VBR: c_uint = 4;
+/// `VA_RC_CQP`.
+pub const VA_RC_CQP: c_uint = 16;
+
+/// `VA_ENC_PACKED_HEADER_SEQUENCE`.
+pub const VA_ENC_PACKED_HEADER_SEQUENCE: c_uint = 1;
+/// `VA_ENC_PACKED_HEADER_PICTURE`.
+pub const VA_ENC_PACKED_HEADER_PICTURE: c_uint = 2;
+/// `VA_ENC_PACKED_HEADER_SLICE`.
+pub const VA_ENC_PACKED_HEADER_SLICE: c_uint = 4;
 
 const VA_PADDING_LOW: usize = 4;
 
@@ -107,6 +142,21 @@ struct VaConfigAttrib {
     attrib_type: c_int,
     value: c_uint,
 }
+
+#[repr(C)]
+struct VaCodedBufferSegment {
+    size: u32,
+    bit_offset: u32,
+    status: u32,
+    reserved: u32,
+    buf: *mut c_void,
+    next: *mut VaCodedBufferSegment,
+    va_reserved: [u32; VA_PADDING_LOW],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VaCodedBufferSegment>() == 48);
+};
 
 #[link(name = "va-drm")]
 unsafe extern "C" {
@@ -375,15 +425,35 @@ impl VaApiDisplay {
         profile: VaProfile,
         entrypoint: VaEntrypoint,
     ) -> Result<VaApiConfig<'_>> {
+        self.create_config_with_attribs(profile, entrypoint, &[])
+    }
+
+    /// Creates a RAII [`VaApiConfig`] for `(profile, entrypoint)` with `attribs`.
+    pub fn create_config_with_attribs(
+        &self,
+        profile: VaProfile,
+        entrypoint: VaEntrypoint,
+        attribs: &[(c_int, c_uint)],
+    ) -> Result<VaApiConfig<'_>> {
         let mut config_id: VaConfigId = 0;
-        // SAFETY: `self.display` is valid; `attrib_list` may be null with `num_attribs == 0`.
+        let mut raw_attribs: Vec<VaConfigAttrib> = attribs
+            .iter()
+            .map(|&(attrib_type, value)| VaConfigAttrib { attrib_type, value })
+            .collect();
+        let num_attribs = c_int::try_from(raw_attribs.len()).unwrap_or(0);
+        let ptr_attribs = if raw_attribs.is_empty() {
+            ptr::null_mut()
+        } else {
+            raw_attribs.as_mut_ptr()
+        };
+        // SAFETY: `self.display` is valid and `raw_attribs` stays alive for `vaCreateConfig`.
         let status = unsafe {
             vaCreateConfig(
                 self.display,
                 profile,
                 entrypoint,
-                ptr::null_mut(),
-                0,
+                ptr_attribs,
+                num_attribs,
                 &raw mut config_id,
             )
         };
@@ -570,6 +640,59 @@ impl<'a> VaApiContext<'a> {
         })
     }
 
+    /// Creates an empty coded output buffer of `size` bytes for hardware encoding.
+    pub fn create_coded_buffer(&self, size: usize) -> Result<VaApiBuffer<'a>> {
+        let size_u32 = u32::try_from(size)
+            .map_err(|_| MediaError::InvalidData("coded buffer size overflow".to_owned()))?;
+        let mut buffer_id: VaBufferId = 0;
+        // SAFETY: `data` may be null for `VAEncCodedBufferType`.
+        let status = unsafe {
+            vaCreateBuffer(
+                self.display.display,
+                self.context_id,
+                VA_BUFFER_ENC_CODED,
+                size_u32,
+                1,
+                ptr::null(),
+                &raw mut buffer_id,
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaCreateBuffer(coded)", status));
+        }
+        Ok(VaApiBuffer {
+            display: self.display,
+            buffer_id,
+        })
+    }
+
+    /// Maps a `VAEncCodedBufferType` buffer and copies all bitstream segments into a `Vec<u8>`.
+    pub fn read_coded_buffer(&self, buf: &VaApiBuffer<'_>) -> Result<Vec<u8>> {
+        let mut raw_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `buf.buffer_id` is a valid coded buffer owned by `self.display`.
+        let status = unsafe { vaMapBuffer(self.display.display, buf.buffer_id, &raw mut raw_ptr) };
+        if status != VA_STATUS_SUCCESS || raw_ptr.is_null() {
+            return Err(va_err("vaMapBuffer(coded)", status));
+        }
+
+        let mut out = Vec::new();
+        let mut seg_ptr = raw_ptr.cast::<VaCodedBufferSegment>();
+        while !seg_ptr.is_null() {
+            // SAFETY: `seg_ptr` points to a valid `VACodedBufferSegment` while mapped.
+            let seg = unsafe { &*seg_ptr };
+            let seg_len = usize::try_from(seg.size).unwrap_or(0);
+            if seg_len > 0 && !seg.buf.is_null() {
+                // SAFETY: `seg.buf` is valid for `seg.size` bytes while mapped.
+                let slice = unsafe { std::slice::from_raw_parts(seg.buf.cast::<u8>(), seg_len) };
+                out.extend_from_slice(slice);
+            }
+            seg_ptr = seg.next;
+        }
+        // SAFETY: `buf.buffer_id` is currently mapped.
+        let _ = unsafe { vaUnmapBuffer(self.display.display, buf.buffer_id) };
+        Ok(out)
+    }
+
     /// Begins submitting decode/encode commands targeting `surface_id`.
     pub fn begin_picture(&self, surface_id: u32) -> Result<()> {
         // SAFETY: `self.display` and `self.context_id` are valid.
@@ -749,6 +872,92 @@ impl VaApiImage<'_> {
             }
 
             Ok(vf)
+        })();
+
+        // SAFETY: Matches the successful `vaMapBuffer` above.
+        let _ = unsafe { vaUnmapBuffer(self.display.display, self.image.buf) };
+        res
+    }
+
+    /// Maps the underlying `NV12` GPU image buffer and uploads a [`PixelFormat::Yuv420p`]
+    /// [`VideoFrame`] into it.
+    #[allow(clippy::similar_names)]
+    pub fn write_yuv420p(&self, frame: &VideoFrame) -> Result<()> {
+        if frame.format != PixelFormat::Yuv420p {
+            return Err(MediaError::UnsupportedFormat(format!(
+                "write_yuv420p expects Yuv420p, got {:?}",
+                frame.format
+            )));
+        }
+        if self.image.format.fourcc != VA_FOURCC_NV12 {
+            return Err(MediaError::UnsupportedFormat(format!(
+                "unsupported VAImage fourcc for upload: 0x{:08x}",
+                self.image.format.fourcc
+            )));
+        }
+        let img_w = usize::from(self.image.width);
+        let img_h = usize::from(self.image.height);
+        let copy_w = (frame.width as usize).min(img_w);
+        let copy_h = (frame.height as usize).min(img_h);
+        let copy_cw = copy_w.div_ceil(2);
+        let copy_ch = copy_h.div_ceil(2);
+
+        let y_src = frame
+            .buffer
+            .plane(0)
+            .ok_or_else(|| MediaError::InvalidData("missing Y plane".to_owned()))?;
+        let u_src = frame
+            .buffer
+            .plane(1)
+            .ok_or_else(|| MediaError::InvalidData("missing U plane".to_owned()))?;
+        let v_src = frame
+            .buffer
+            .plane(2)
+            .ok_or_else(|| MediaError::InvalidData("missing V plane".to_owned()))?;
+
+        let mut raw_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `self.display` and `self.image.buf` are valid.
+        let status = unsafe { vaMapBuffer(self.display.display, self.image.buf, &raw mut raw_ptr) };
+        if status != VA_STATUS_SUCCESS || raw_ptr.is_null() {
+            return Err(va_err("vaMapBuffer(upload)", status));
+        }
+
+        let res = (|| -> Result<()> {
+            let total_len = usize::try_from(self.image.data_size)
+                .map_err(|_| MediaError::InvalidData("VAImage data_size overflow".to_owned()))?;
+            // SAFETY: `raw_ptr` is mapped for `total_len` writable bytes until `vaUnmapBuffer`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(raw_ptr.cast::<u8>(), total_len) };
+
+            let y_pitch = usize::try_from(self.image.pitches[0]).unwrap_or(0);
+            let y_off = usize::try_from(self.image.offsets[0]).unwrap_or(0);
+            let uv_pitch = usize::try_from(self.image.pitches[1]).unwrap_or(0);
+            let uv_off = usize::try_from(self.image.offsets[1]).unwrap_or(0);
+
+            for row in 0..copy_h {
+                let s0 = row * y_src.stride();
+                let d0 = y_off + row * y_pitch;
+                if s0 + copy_w <= y_src.data().len() && d0 + copy_w <= dst.len() {
+                    dst[d0..d0 + copy_w].copy_from_slice(&y_src.data()[s0..s0 + copy_w]);
+                }
+            }
+            for row in 0..copy_ch {
+                let us0 = row * u_src.stride();
+                let vs0 = row * v_src.stride();
+                let d0 = uv_off + row * uv_pitch;
+                if us0 + copy_cw <= u_src.data().len()
+                    && vs0 + copy_cw <= v_src.data().len()
+                    && d0 + copy_cw * 2 <= dst.len()
+                {
+                    let u_row = &u_src.data()[us0..us0 + copy_cw];
+                    let v_row = &v_src.data()[vs0..vs0 + copy_cw];
+                    let d_row = &mut dst[d0..d0 + copy_cw * 2];
+                    for col in 0..copy_cw {
+                        d_row[col * 2] = u_row[col];
+                        d_row[col * 2 + 1] = v_row[col];
+                    }
+                }
+            }
+            Ok(())
         })();
 
         // SAFETY: Matches the successful `vaMapBuffer` above.

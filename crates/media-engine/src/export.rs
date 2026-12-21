@@ -80,6 +80,8 @@ impl<W: Write + Seek + Send> Muxer for SessionMuxer<W> {
 
 enum SessionVideoEncoder {
     H264(Box<H264Encoder>),
+    #[cfg(all(feature = "vaapi", target_os = "linux"))]
+    VaApiH264(Box<media_codecs::VaApiH264Encoder>),
     Av1(Box<Av1Encoder>),
 }
 
@@ -87,6 +89,8 @@ impl Encoder for SessionVideoEncoder {
     fn codec_id(&self) -> CodecId {
         match self {
             Self::H264(e) => e.codec_id(),
+            #[cfg(all(feature = "vaapi", target_os = "linux"))]
+            Self::VaApiH264(e) => e.codec_id(),
             Self::Av1(e) => e.codec_id(),
         }
     }
@@ -94,6 +98,8 @@ impl Encoder for SessionVideoEncoder {
     fn send_frame(&mut self, frame: &DecodedFrame) -> Result<()> {
         match self {
             Self::H264(e) => e.send_frame(frame),
+            #[cfg(all(feature = "vaapi", target_os = "linux"))]
+            Self::VaApiH264(e) => e.send_frame(frame),
             Self::Av1(e) => e.send_frame(frame),
         }
     }
@@ -101,6 +107,8 @@ impl Encoder for SessionVideoEncoder {
     fn receive_packet(&mut self) -> Result<Packet> {
         match self {
             Self::H264(e) => e.receive_packet(),
+            #[cfg(all(feature = "vaapi", target_os = "linux"))]
+            Self::VaApiH264(e) => e.receive_packet(),
             Self::Av1(e) => e.receive_packet(),
         }
     }
@@ -108,6 +116,8 @@ impl Encoder for SessionVideoEncoder {
     fn flush(&mut self) -> Result<()> {
         match self {
             Self::H264(e) => e.flush(),
+            #[cfg(all(feature = "vaapi", target_os = "linux"))]
+            Self::VaApiH264(e) => e.flush(),
             Self::Av1(e) => e.flush(),
         }
     }
@@ -165,6 +175,8 @@ pub struct ExportConfig {
     pub metadata: Metadata,
     /// Places MP4 `moov` before `mdat` for instant web/streaming playback (default `true`).
     pub faststart: bool,
+    /// Prefers hardware-accelerated video encoding (e.g. Linux VA-API) when available (default `false`).
+    pub prefer_hardware: bool,
 }
 
 impl ExportConfig {
@@ -178,6 +190,7 @@ impl ExportConfig {
             audio: Some(AacEncoderConfig::new(48_000, 2)),
             metadata: Metadata::default(),
             faststart: true,
+            prefer_hardware: false,
         }
     }
 
@@ -185,6 +198,13 @@ impl ExportConfig {
     #[must_use]
     pub const fn with_faststart(mut self, faststart: bool) -> Self {
         self.faststart = faststart;
+        self
+    }
+
+    /// Sets whether hardware-accelerated video encoding is preferred when available.
+    #[must_use]
+    pub const fn with_prefer_hardware(mut self, prefer_hardware: bool) -> Self {
+        self.prefer_hardware = prefer_hardware;
         self
     }
 
@@ -227,14 +247,45 @@ impl ExportSession<BufWriter<File>> {
 
 impl<W: Write + Seek + Send> ExportSession<W> {
     /// Creates a new [`ExportSession`] writing container output to `writer`.
+    #[allow(clippy::too_many_lines)]
     pub fn new(writer: W, config: ExportConfig) -> Result<Self> {
         let fps_num = config.fps_num.max(1);
         let fps_den = config.fps_den.max(1);
 
         let (video_encoder, video_params, audio_encoder, mut muxer) = match config.container {
             ExportContainer::Mp4 | ExportContainer::Mkv => {
-                let v_enc = H264Encoder::new(config.video)?;
-                let v_params = v_enc.codec_parameters(fps_num, fps_den);
+                #[cfg(all(feature = "vaapi", target_os = "linux"))]
+                let hw_enc = if config.prefer_hardware {
+                    let hw_cfg = media_codecs::VaApiH264EncoderConfig {
+                        width: config.video.width,
+                        height: config.video.height,
+                        qp: config.video.qp,
+                        keyframe_interval: config.video.keyframe_interval,
+                        fps_num,
+                        fps_den,
+                    };
+                    media_codecs::VaApiH264Encoder::new(hw_cfg).ok()
+                } else {
+                    None
+                };
+
+                #[cfg(all(feature = "vaapi", target_os = "linux"))]
+                let (v_enc_enum, v_params) = if let Some(hw) = hw_enc {
+                    let vp = hw.codec_parameters();
+                    (SessionVideoEncoder::VaApiH264(Box::new(hw)), vp)
+                } else {
+                    let v_enc = H264Encoder::new(config.video)?;
+                    let vp = v_enc.codec_parameters(fps_num, fps_den);
+                    (SessionVideoEncoder::H264(Box::new(v_enc)), vp)
+                };
+
+                #[cfg(not(all(feature = "vaapi", target_os = "linux")))]
+                let (v_enc_enum, v_params) = {
+                    let v_enc = H264Encoder::new(config.video)?;
+                    let vp = v_enc.codec_parameters(fps_num, fps_den);
+                    (SessionVideoEncoder::H264(Box::new(v_enc)), vp)
+                };
+
                 let a_enc = config
                     .audio
                     .map(AacEncoder::new)
@@ -247,12 +298,7 @@ impl<W: Write + Seek + Send> ExportSession<W> {
                     ExportContainer::Mkv => SessionMuxer::Mkv(MkvMuxer::new(writer)),
                     ExportContainer::Webm => unreachable!(),
                 };
-                (
-                    SessionVideoEncoder::H264(Box::new(v_enc)),
-                    v_params,
-                    a_enc,
-                    mux,
-                )
+                (v_enc_enum, v_params, a_enc, mux)
             }
             ExportContainer::Webm => {
                 let mut av1_cfg = Av1EncoderConfig::new(

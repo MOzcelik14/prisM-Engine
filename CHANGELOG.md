@@ -47,6 +47,7 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
   - `VaApiH264Decoder` (`prism-vaapi-h264`): H.264 Main/High with B-frame `RefPicList1`, POC reordering, and SPS display-dimension cropping (verified on live Intel iHD 24.1.0 at `320x240` and `1920x1080`).
   - `VaApiHevcDecoder` (`prism-vaapi-hevc`): HEVC (H.265) Main long-format decode with `pred_weight_table`, DPB/POC reordering, and B-frame support (verified on live Intel iHD 24.1.0).
   - `VaApiVp9Decoder` (`prism-vaapi-vp9`): VP9 Profile 0 superframe and uncompressed header decode with display-dimension cropping (verified on live Intel iHD 24.1.0 including non-multiple-of-16 `322x242` and `1280x720`).
+  - `VaApiH264Encoder` (`VaApiH264EncoderConfig`) and `ExportConfig::with_prefer_hardware(true)`: Linux VA-API High Profile H.264 hardware encoding (`EncSliceLP`/`EncSlice` CQP with packed SPS/PPS/Slice headers and `avcC` MP4 output, verified end-to-end on live Intel iHD 24.1.0).
 
 ### Fixed
 - Fixed `VaApiH264Decoder` returning coded macroblock height (`1088`) instead of SPS-cropped display height (`1080`) on 1080p High Profile streams via shared `crop_yuv420p` cropping (also applied to `VaApiVp9Decoder`).

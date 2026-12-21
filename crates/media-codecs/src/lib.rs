@@ -24,6 +24,8 @@ pub mod vaapi;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi_h264;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub mod vaapi_h264_enc;
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi_hevc;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi_vp9;
@@ -50,6 +52,8 @@ pub use registry::{
 };
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub use vaapi_h264::{VaApiH264Decoder, register_vaapi_decoders};
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub use vaapi_h264_enc::{VaApiH264Encoder, VaApiH264EncoderConfig};
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub use vaapi_hevc::VaApiHevcDecoder;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]

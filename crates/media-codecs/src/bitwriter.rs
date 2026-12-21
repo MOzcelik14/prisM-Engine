@@ -14,6 +14,11 @@ impl BitWriter {
         Self::default()
     }
 
+    /// Returns the total number of bits written so far.
+    pub fn bit_len(&self) -> usize {
+        self.bytes.len() * 8 + usize::from(self.bits_in_cur)
+    }
+
     /// Writes a single bit (`0` or `1`).
     #[inline]
     pub fn write_bit(&mut self, bit: bool) {
