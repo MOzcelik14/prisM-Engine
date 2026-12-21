@@ -413,7 +413,7 @@ impl VaApiH264Decoder {
         nal: &[u8],
         pts: Option<i64>,
         tb: TimeBase,
-    ) -> Result<Option<VideoFrame>> {
+    ) -> Result<Option<(i32, VideoFrame)>> {
         if nal.len() < 2 {
             return Ok(None);
         }
@@ -600,7 +600,7 @@ impl VaApiH264Decoder {
             }
         }
 
-        Ok(Some(target_surface_id.1))
+        Ok(Some((poc, target_surface_id.1)))
     }
 
     #[allow(clippy::similar_names)]
@@ -760,14 +760,7 @@ impl Decoder for VaApiH264Decoder {
             self.time_base
         };
         for nal in nals {
-            if let Some(vf) = self.decode_slice_nal(nal, packet.pts, tb)? {
-                let poc = if let Some(last) = self.ref_slots.back()
-                    && vf.info.is_keyframe
-                {
-                    last.poc
-                } else {
-                    self.prev_poc_msb + self.prev_poc_lsb
-                };
+            if let Some((poc, vf)) = self.decode_slice_nal(nal, packet.pts, tb)? {
                 self.reorder_buf.push((poc, vf));
                 if self.reorder_buf.len() > REORDER_DEPTH {
                     if let Some((min_idx, _)) = self

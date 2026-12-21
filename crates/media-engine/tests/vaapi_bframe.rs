@@ -84,6 +84,7 @@ fn vaapi_open_path_prefer_hw_decodes_bframe_h264_mp4() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 fn vaapi_open_path_prefer_hw_decodes_1080p_high_bframe_h264() {
     if !std::path::Path::new("/dev/dri/renderD128").exists() {
         return;
@@ -137,7 +138,18 @@ fn vaapi_open_path_prefer_hw_decodes_1080p_high_bframe_h264() {
         .clone();
     assert!(session.has_decoder(vs.id));
 
-    let mut decoded_count = 0usize;
+    let mut sw_session = MediaSession::open_path_builtin(&mp4_path).expect("open sw");
+    let mut sw_frames = Vec::new();
+    loop {
+        match sw_session.next_frame_for_stream(vs.id) {
+            Ok(DecodedFrame::Video(vf)) => sw_frames.push(vf),
+            Ok(_) => {}
+            Err(MediaError::EndOfStream) => break,
+            Err(e) => panic!("sw err: {e}"),
+        }
+    }
+
+    let mut hw_frames = Vec::new();
     loop {
         match session.next_frame_for_stream(vs.id) {
             Ok(DecodedFrame::Video(vf)) => {
@@ -147,14 +159,37 @@ fn vaapi_open_path_prefer_hw_decodes_1080p_high_bframe_h264() {
                 let y_nonzero = y.iter().filter(|&&b| b != 0).count();
                 assert!(
                     y_nonzero > (1920 * 1080) / 2,
-                    "frame {decoded_count} has mostly zero luma ({y_nonzero}), possible broken DPB/weighted_pred"
+                    "frame {} has mostly zero luma ({y_nonzero}), possible broken DPB/weighted_pred",
+                    hw_frames.len()
                 );
-                decoded_count += 1;
+                hw_frames.push(vf);
             }
             Ok(_) => {}
             Err(MediaError::EndOfStream) => break,
             Err(e) => panic!("unexpected 1080p H.264 decode error: {e}"),
         }
+    }
+    let decoded_count = hw_frames.len();
+    for (idx, (sw, hw)) in sw_frames.iter().zip(hw_frames.iter()).enumerate() {
+        let sw_y = sw.buffer.plane(0).expect("sw y").data();
+        let hw_y = hw.buffer.plane(0).expect("hw y").data();
+        let mut diff_sum = 0u64;
+        for row in 0..1080usize {
+            let s0 = row * sw.buffer.plane(0).expect("sw y").stride();
+            let h0 = row * hw.buffer.plane(0).expect("hw y").stride();
+            for col in 0..1920usize {
+                diff_sum += u64::from(sw_y[s0 + col].abs_diff(hw_y[h0 + col]));
+            }
+        }
+        let mad = diff_sum as f64 / (1920.0 * 1080.0);
+        assert!(
+            mad < 5.0,
+            "1080p GPU frame {idx} diverged from software decoder: MAD={mad:.3}"
+        );
+        assert_eq!(
+            sw.info.pts, hw.info.pts,
+            "PTS order mismatch at frame {idx}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
