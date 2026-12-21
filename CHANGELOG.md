@@ -3,9 +3,11 @@
 All notable changes to **prisM. Engine** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Conventional Commits](https://www.conventionalcommits.org/).
+and this project uses **CalVer** (`YYYY.MM.MICRO`) with [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
+
+## [2026.12.0] - 2026-12-21
 
 ### Added
 - Initial Cargo workspace with Rust edition 2024 (`media-core`, `media-io`, `media-container`, `media-video`, `media-audio`, `media-codecs`).
