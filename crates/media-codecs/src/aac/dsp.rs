@@ -175,7 +175,9 @@ fn dequantize_and_pns(
     state: &mut ChannelState,
     out: &mut [f64; 1024],
 ) {
-    let swb = swb_table(ics.info.window_sequence.is_short(), sfi);
+    let is_short = ics.info.window_sequence.is_short();
+    let swb = swb_table(is_short, sfi);
+    let win_len = if is_short { 128 } else { 1024 };
     let mut w_start = 0_usize;
 
     let num_groups = ics.info.num_window_groups.min(ics.sfb_cb.len());
@@ -189,8 +191,8 @@ fn dequantize_and_pns(
             .min(ics.scale_factors[g].len());
         for sfb in 0..max_sfb {
             let cb = ics.sfb_cb[g][sfb];
-            let start = usize::from(swb[sfb]).min(128);
-            let end = usize::from(swb[sfb + 1]).min(128);
+            let start = usize::from(swb[sfb]).min(win_len);
+            let end = usize::from(swb[sfb + 1]).min(win_len);
             if start >= end {
                 continue;
             }
@@ -247,6 +249,7 @@ fn apply_stereo_tools(
     // M/S and Intensity Stereo operate on shared grouping/window layout.
     let is_short = right.info.window_sequence.is_short();
     let swb = swb_table(is_short, sfi);
+    let win_len = if is_short { 128 } else { 1024 };
     let mut w_start = 0_usize;
 
     let num_groups = right
@@ -275,8 +278,8 @@ fn apply_stereo_tools(
                 1 => ms_mask.used[g][sfb],
                 _ => false,
             };
-            let start = usize::from(swb[sfb]).min(128);
-            let end = usize::from(swb[sfb + 1]).min(128);
+            let start = usize::from(swb[sfb]).min(win_len);
+            let end = usize::from(swb[sfb + 1]).min(win_len);
             if start >= end {
                 continue;
             }
