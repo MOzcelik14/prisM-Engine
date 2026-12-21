@@ -81,6 +81,7 @@ fn vaapi_open_path_prefer_hw_decodes_hevc_mp4() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn vaapi_open_path_prefer_hw_decodes_hevc_with_bframes() {
     if !std::path::Path::new("/dev/dri/renderD128").exists() {
         return;
@@ -130,18 +131,60 @@ fn vaapi_open_path_prefer_hw_decodes_hevc_with_bframes() {
     assert_eq!(vs.codec.codec_id, CodecId::H265);
     assert!(session.has_decoder(vs.id));
 
-    let mut decoded_count = 0usize;
+    let mut hw_frames: Vec<Vec<u8>> = Vec::new();
     loop {
         match session.next_frame_for_stream(vs.id) {
             Ok(DecodedFrame::Video(vf)) => {
                 assert_eq!(vf.width, 640);
                 assert_eq!(vf.height, 360);
-                decoded_count += 1;
+                let y = vf.buffer.plane(0).expect("y").data();
+                let y_nz = y.iter().filter(|&&b| b != 0).count();
+                assert!(
+                    y_nz > (640 * 360) / 2,
+                    "HEVC frame {} mostly zero",
+                    hw_frames.len()
+                );
+                hw_frames.push(y.to_vec());
             }
             Ok(_) => {}
             Err(MediaError::EndOfStream) => break,
             Err(e) => panic!("unexpected HEVC B-frame decode error: {e}"),
         }
+    }
+    let decoded_count = hw_frames.len();
+
+    let ref_yuv = tmp_dir.join("ref.yuv");
+    let ff_status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-i"])
+        .arg(&mp4_path)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
+        .arg(&ref_yuv)
+        .output()
+        .expect("ffmpeg reference decode");
+    assert!(
+        ff_status.status.success(),
+        "ffmpeg reference decode failed: {}",
+        String::from_utf8_lossy(&ff_status.stderr)
+    );
+    let ref_bytes = std::fs::read(&ref_yuv).expect("read ref.yuv");
+    let y_size = 640 * 360;
+    let frame_size = y_size + (y_size / 2);
+    for (idx, hw_y) in hw_frames.iter().enumerate() {
+        let offset = idx * frame_size;
+        assert!(
+            offset + y_size <= ref_bytes.len(),
+            "missing ffmpeg reference frame {idx}"
+        );
+        let ref_y = &ref_bytes[offset..offset + y_size];
+        let abs_sum: u64 = hw_y
+            .iter()
+            .zip(ref_y.iter())
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let mad = abs_sum as f64 / y_size as f64;
+        eprintln!("HEVC B-frame #{idx} MAD={mad:.3}");
+        assert!(mad < 3.0, "HEVC B-frame #{idx} MAD too high: {mad:.3}");
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

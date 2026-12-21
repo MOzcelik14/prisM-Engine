@@ -814,6 +814,9 @@ struct ParsedSliceHeader {
     dependent_slice_segment_flag: bool,
     slice_type: u8, // 0=B, 1=P, 2=I
     poc_lsb: u32,
+    rps: ShortTermRps,
+    list_entry_l0: Option<Vec<usize>>,
+    list_entry_l1: Option<Vec<usize>>,
     slice_sao_luma_flag: bool,
     slice_sao_chroma_flag: bool,
     slice_temporal_mvp_enabled_flag: bool,
@@ -968,6 +971,9 @@ fn parse_slice_header(
         dependent_slice_segment_flag,
         slice_type: 2,
         poc_lsb: 0,
+        rps: ShortTermRps::default(),
+        list_entry_l0: None,
+        list_entry_l1: None,
         slice_sao_luma_flag: false,
         slice_sao_chroma_flag: false,
         slice_temporal_mvp_enabled_flag: false,
@@ -1093,16 +1099,20 @@ fn parse_slice_header(
                 let num_total_curr = rps.used_s0.iter().filter(|&&u| u).count()
                     + rps.used_s1.iter().filter(|&&u| u).count();
                 if num_total_curr > 1 {
-                    let entry_bits = (u32::BITS - (num_total_curr - 1).leading_zeros()) as usize;
+                    let entry_bits = u32::BITS - (num_total_curr - 1).leading_zeros();
                     if br.read_bit()? != 0 {
+                        let mut l0_entries = Vec::with_capacity(usize::from(num_ref_idx_l0) + 1);
                         for _ in 0..=num_ref_idx_l0 {
-                            br.skip_bits(entry_bits)?;
+                            l0_entries.push(br.read_bits(entry_bits)? as usize);
                         }
+                        out.list_entry_l0 = Some(l0_entries);
                     }
                     if slice_type == 0 && br.read_bit()? != 0 {
+                        let mut l1_entries = Vec::with_capacity(usize::from(num_ref_idx_l1) + 1);
                         for _ in 0..=num_ref_idx_l1 {
-                            br.skip_bits(entry_bits)?;
+                            l1_entries.push(br.read_bits(entry_bits)? as usize);
                         }
+                        out.list_entry_l1 = Some(l1_entries);
                     }
                 }
             }
@@ -1180,6 +1190,7 @@ fn parse_slice_header(
 
     out.slice_type = slice_type;
     out.poc_lsb = poc_lsb;
+    out.rps = rps;
     out.slice_sao_luma_flag = slice_sao_luma_flag;
     out.slice_sao_chroma_flag = slice_sao_chroma_flag;
     out.slice_temporal_mvp_enabled_flag = slice_temporal_mvp_enabled_flag;
@@ -1402,7 +1413,13 @@ impl VaApiHevcDecoder {
         })
     }
 
-    fn compute_poc(&mut self, sh: &ParsedSliceHeader, sps: &HevcSps) -> i32 {
+    fn compute_poc(
+        &mut self,
+        nal_type: u8,
+        temporal_id: u8,
+        sh: &ParsedSliceHeader,
+        sps: &HevcSps,
+    ) -> i32 {
         if sh.is_idr {
             self.prev_poc_lsb = 0;
             self.prev_poc_msb = 0;
@@ -1419,8 +1436,12 @@ impl VaApiHevcDecoder {
             self.prev_poc_msb
         };
         let poc = poc_msb + curr_lsb;
-        self.prev_poc_lsb = sh.poc_lsb;
-        self.prev_poc_msb = poc_msb;
+        // ITU-T H.265 §8.3.1: update prevTid0Pic only for TemporalId == 0 non-RASL/RADL/SLNR pictures.
+        let is_slnr_or_rasl_radl = matches!(nal_type, 0 | 2 | 4 | 6 | 7 | 8 | 9);
+        if temporal_id == 0 && !is_slnr_or_rasl_radl {
+            self.prev_poc_lsb = sh.poc_lsb;
+            self.prev_poc_msb = poc_msb;
+        }
         poc
     }
 
@@ -1470,7 +1491,8 @@ impl VaApiHevcDecoder {
             .cloned()
             .ok_or_else(|| MediaError::InvalidData("HEVC missing SPS".into()))?;
 
-        let poc = self.compute_poc(&sh, &sps);
+        let temporal_id = (nal[1] & 0x07).saturating_sub(1);
+        let poc = self.compute_poc(nal_type, temporal_id, &sh, &sps);
         if sh.is_idr {
             self.drain_reorder(true);
             self.dpb.clear();
@@ -1564,50 +1586,89 @@ impl VaApiHevcDecoder {
                 | (u32::from(sh.is_idr) << 12)
                 | (u32::from(sh.slice_type == 2) << 13);
 
-            // Populate DPB ReferenceFrames[15] and RefPicList0/1 (NumPocTotalCurr <= 8 per VA-API spec).
+            // Populate DPB ReferenceFrames[15] and RefPicList0/1 per ITU-T H.265 §8.3.2 & §8.3.4.
             let mut ref_l0 = [0xFFu8; 15];
             let mut ref_l1 = [0xFFu8; 15];
-            let mut l0_cands: Vec<(i32, u8)> = Vec::new();
-            let mut l1_cands: Vec<(i32, u8)> = Vec::new();
-            let mut active_curr = 0usize;
-            for (idx, slot) in dpb_snapshot.iter().take(15).enumerate() {
-                let mut flags = 0u32;
-                if active_curr < 8 && sh.slice_type != 2 {
-                    match slot.poc.cmp(&poc) {
-                        std::cmp::Ordering::Less => {
-                            flags |= VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
-                            l0_cands.push((poc - slot.poc, idx as u8));
-                            active_curr += 1;
-                        }
-                        std::cmp::Ordering::Greater => {
-                            flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
-                            l1_cands.push((slot.poc - poc, idx as u8));
-                            active_curr += 1;
-                        }
-                        std::cmp::Ordering::Equal => {}
+            let mut dpb_flags = [0u32; 15];
+            let mut st_curr_before: Vec<u8> = Vec::new();
+            let mut st_curr_after: Vec<u8> = Vec::new();
+            let find_dpb_idx = |target_poc: i32| -> Option<u8> {
+                dpb_snapshot
+                    .iter()
+                    .take(15)
+                    .position(|s| s.poc == target_poc)
+                    .map(|p| p as u8)
+            };
+            if sh.slice_type != 2 {
+                for (&d_poc, &used) in sh.rps.delta_poc_s0.iter().zip(sh.rps.used_s0.iter()) {
+                    if used && let Some(idx) = find_dpb_idx(poc + d_poc) {
+                        dpb_flags[usize::from(idx)] = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
+                        st_curr_before.push(idx);
                     }
                 }
+                for (&d_poc, &used) in sh.rps.delta_poc_s1.iter().zip(sh.rps.used_s1.iter()) {
+                    if used && let Some(idx) = find_dpb_idx(poc + d_poc) {
+                        dpb_flags[usize::from(idx)] = VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
+                        st_curr_after.push(idx);
+                    }
+                }
+                // Fallback if slice arrived after seek before full RPS history
+                if st_curr_before.is_empty() && st_curr_after.is_empty() {
+                    let mut active = 0usize;
+                    for (idx, slot) in dpb_snapshot.iter().take(15).enumerate() {
+                        if active >= 8 {
+                            break;
+                        }
+                        if slot.poc < poc {
+                            dpb_flags[idx] = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
+                            st_curr_before.push(idx as u8);
+                            active += 1;
+                        } else if slot.poc > poc {
+                            dpb_flags[idx] = VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
+                            st_curr_after.push(idx as u8);
+                            active += 1;
+                        }
+                    }
+                }
+            }
+            for (idx, slot) in dpb_snapshot.iter().take(15).enumerate() {
                 pic.reference_frames[idx] = VaPictureHevc {
                     picture_id: slot.surface_id,
                     pic_order_cnt: slot.poc,
-                    flags,
+                    flags: dpb_flags[idx],
                     va_reserved: [0; 4],
                 };
             }
-            // Closest past references first in L0, then closest future
-            l0_cands.sort_by_key(|&(dist, _)| dist);
-            l1_cands.sort_by_key(|&(dist, _)| dist);
+
             if sh.slice_type != 2 {
-                for (l0_pos, &(_, idx)) in
-                    l0_cands.iter().chain(l1_cands.iter()).take(15).enumerate()
-                {
-                    ref_l0[l0_pos] = idx;
+                let mut rpl_temp0: Vec<u8> = Vec::with_capacity(16);
+                rpl_temp0.extend_from_slice(&st_curr_before);
+                rpl_temp0.extend_from_slice(&st_curr_after);
+                if !rpl_temp0.is_empty() {
+                    let n0 = (usize::from(sh.num_ref_idx_l0_active_minus1) + 1).min(15);
+                    for (i, slot) in ref_l0.iter_mut().enumerate().take(n0) {
+                        let mapped = sh
+                            .list_entry_l0
+                            .as_ref()
+                            .and_then(|v| v.get(i).copied())
+                            .unwrap_or(i % rpl_temp0.len());
+                        *slot = rpl_temp0[mapped % rpl_temp0.len()];
+                    }
                 }
                 if sh.slice_type == 0 {
-                    for (l1_pos, &(_, idx)) in
-                        l1_cands.iter().chain(l0_cands.iter()).take(15).enumerate()
-                    {
-                        ref_l1[l1_pos] = idx;
+                    let mut rpl_temp1: Vec<u8> = Vec::with_capacity(16);
+                    rpl_temp1.extend_from_slice(&st_curr_after);
+                    rpl_temp1.extend_from_slice(&st_curr_before);
+                    if !rpl_temp1.is_empty() {
+                        let n1 = (usize::from(sh.num_ref_idx_l1_active_minus1) + 1).min(15);
+                        for (i, slot) in ref_l1.iter_mut().enumerate().take(n1) {
+                            let mapped = sh
+                                .list_entry_l1
+                                .as_ref()
+                                .and_then(|v| v.get(i).copied())
+                                .unwrap_or(i % rpl_temp1.len());
+                            *slot = rpl_temp1[mapped % rpl_temp1.len()];
+                        }
                     }
                 }
             }
