@@ -40,3 +40,13 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - Added `MediaSession::extract_thumbnail_strip` (keyframe/adaptive/frame-accurate), `MediaSession::extract_waveform` (streaming min/max/RMS), and `RemuxContainer` + keyframe-aligned range trimming (`remux_with_options`).
 - Added `EbuR128Meter` (ITU-R BS.1770-4 K-weighted gated LUFS), `SoftLimiter`, `AudioCompressor`, and `apply_fade_interleaved_f32` in `media-audio`.
 - Added `CubeLut3d` (`.cube` parser + trilinear interpolation), `ColorGradeParams`, `ScaleAlgorithm::Lanczos3`, `composite_rgba8` (`BlendMode`), `render_transition_rgba8` (`TransitionKind`), `gaussian_blur_rgba8`, and `sharpen_rgba8` in `media-video`.
+- Added `detect_scene_cuts` (64x36 luma MAD) and `detect_silence` (streaming RMS) in `media-engine`.
+- Added zero-dependency SRT/WebVTT subtitle parsing, formatting, and time shifting (`SubtitleTrack` / `SubtitleCue`) in `media-container`.
+- Added pure-Rust 2D translation `VideoStabilizer` (deshake with SAD motion estimation, EMA trajectory smoothing, and border-safe auto-zoom bilinear warp) in `media-video`.
+- Added optional Linux `--features vaapi` `libva-drm` hardware decode backend in `media-codecs` (`VaApiDisplay`, `VaApiConfig`, `VaApiSurfaces`, `VaApiContext`, `VaApiBuffer`, `VaApiImage`), `hvcC` MP4 extradata extraction in `media-container`, and `MediaSession::open_path_prefer_hw` in `media-engine`:
+  - `VaApiH264Decoder` (`prism-vaapi-h264`): H.264 Main/High with B-frame `RefPicList1`, POC reordering, and SPS display-dimension cropping (verified on live Intel iHD 24.1.0 at `320x240` and `1920x1080`).
+  - `VaApiHevcDecoder` (`prism-vaapi-hevc`): HEVC (H.265) Main long-format decode with `pred_weight_table`, DPB/POC reordering, and B-frame support (verified on live Intel iHD 24.1.0).
+  - `VaApiVp9Decoder` (`prism-vaapi-vp9`): VP9 Profile 0 superframe and uncompressed header decode with display-dimension cropping (verified on live Intel iHD 24.1.0 including non-multiple-of-16 `322x242` and `1280x720`).
+
+### Fixed
+- Fixed `VaApiH264Decoder` returning coded macroblock height (`1088`) instead of SPS-cropped display height (`1080`) on 1080p High Profile streams via shared `crop_yuv420p` cropping (also applied to `VaApiVp9Decoder`).

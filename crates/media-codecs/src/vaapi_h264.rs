@@ -273,6 +273,37 @@ pub fn register_vaapi_decoders(registry: &mut crate::registry::CodecRegistry) {
     );
 }
 
+pub(crate) fn crop_yuv420p(src: &VideoFrame, out_w: u32, out_h: u32) -> Result<VideoFrame> {
+    let mut dst = VideoFrame::allocate(out_w, out_h, media_video::PixelFormat::Yuv420p, src.info)?;
+    let y_w = out_w as usize;
+    let y_h = out_h as usize;
+    let uv_w = y_w.div_ceil(2);
+    let uv_h = y_h.div_ceil(2);
+    let specs = [(0usize, y_w, y_h), (1, uv_w, uv_h), (2, uv_w, uv_h)];
+    for (idx, copy_w, copy_h) in specs {
+        let Some(sp) = src.buffer.plane(idx) else {
+            return Err(MediaError::InvalidData("missing source YUV plane".into()));
+        };
+        let Some(dp) = dst.buffer.planes_mut().get_mut(idx) else {
+            return Err(MediaError::InvalidData("missing dest YUV plane".into()));
+        };
+        let s_stride = sp.stride();
+        let d_stride = dp.stride();
+        let s_data = sp.data();
+        let d_data = dp.data_mut();
+        for row in 0..copy_h {
+            let s_off = row.saturating_mul(s_stride);
+            let d_off = row.saturating_mul(d_stride);
+            if s_off + copy_w <= s_data.len() && d_off + copy_w <= d_data.len() {
+                d_data[d_off..d_off + copy_w].copy_from_slice(&s_data[s_off..s_off + copy_w]);
+            }
+        }
+    }
+    dst.color_space = src.color_space;
+    dst.color_range = src.color_range;
+    Ok(dst)
+}
+
 #[derive(Clone, Copy)]
 struct RefSlot {
     surface_id: u32,
@@ -515,6 +546,11 @@ impl VaApiH264Decoder {
 
             let img = pipe.context.derive_image(sid)?;
             let mut vf = img.read_yuv420p(tb)?;
+            let disp_w = sps.display_width();
+            let disp_h = sps.display_height();
+            if disp_w > 0 && disp_h > 0 && (vf.width > disp_w || vf.height > disp_h) {
+                vf = crop_yuv420p(&vf, disp_w.min(vf.width), disp_h.min(vf.height))?;
+            }
             vf.info.pts = pts;
             vf.info.is_keyframe = is_idr;
             (sid, vf)

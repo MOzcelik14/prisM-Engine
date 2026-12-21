@@ -898,6 +898,13 @@ impl VaApiVp9Decoder {
             let vf = if hdr.show_frame {
                 let image = gpu.context.derive_image(surface_id)?;
                 let mut frame = image.read_yuv420p(tb)?;
+                if w > 0 && h > 0 && (frame.width > w || frame.height > h) {
+                    frame = crate::vaapi_h264::crop_yuv420p(
+                        &frame,
+                        w.min(frame.width),
+                        h.min(frame.height),
+                    )?;
+                }
                 frame.info.pts = pts;
                 frame.info.is_keyframe = hdr.frame_type == 0;
                 Some(frame)
