@@ -1477,12 +1477,16 @@ impl VaApiHevcDecoder {
             self.dpb.clear();
         }
 
+        self.ensure_gpu(&sps)?;
         let surface_idx = self.next_surface % SURFACE_POOL_SIZE;
         self.next_surface = self.next_surface.wrapping_add(1);
         let dpb_snapshot: Vec<RefSlot> = self.dpb.iter().copied().collect();
 
         let frame = {
-            let gpu = self.ensure_gpu(&sps)?;
+            let gpu = self
+                .gpu
+                .as_ref()
+                .ok_or_else(|| MediaError::CodecError("VA-API HEVC pipeline unavailable".into()))?;
             let surface_id = gpu.surfaces.ids()[surface_idx];
 
             let mut pic = VaPictureParameterBufferHevc {

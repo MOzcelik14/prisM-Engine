@@ -143,6 +143,12 @@ fn vaapi_open_path_prefer_hw_decodes_1080p_high_bframe_h264() {
             Ok(DecodedFrame::Video(vf)) => {
                 assert_eq!(vf.width, 1920);
                 assert_eq!(vf.height, 1080);
+                let y = vf.buffer.plane(0).expect("y").data();
+                let y_nonzero = y.iter().filter(|&&b| b != 0).count();
+                assert!(
+                    y_nonzero > (1920 * 1080) / 2,
+                    "frame {decoded_count} has mostly zero luma ({y_nonzero}), possible broken DPB/weighted_pred"
+                );
                 decoded_count += 1;
             }
             Ok(_) => {}

@@ -787,6 +787,7 @@ impl VaApiVp9Decoder {
         self.height = hdr.frame_height;
         let w = u32::from(hdr.frame_width);
         let h = u32::from(hdr.frame_height);
+        self.ensure_gpu(w, h)?;
         let surface_idx = self.next_surface % SURFACE_POOL_SIZE;
         self.next_surface = self.next_surface.wrapping_add(1);
         let ref_snapshot = self.ref_surfaces;
@@ -798,7 +799,10 @@ impl VaApiVp9Decoder {
         let seg_pred_probs = self.seg.pred_probs;
 
         let (surface_id, maybe_vf) = {
-            let gpu = self.ensure_gpu(w, h)?;
+            let gpu = self
+                .gpu
+                .as_ref()
+                .ok_or_else(|| MediaError::CodecError("VA-API VP9 pipeline unavailable".into()))?;
             let surface_id = gpu.surfaces.ids()[surface_idx];
             let mut pic_refs = ref_snapshot;
             if hdr.frame_type == 0 {

@@ -466,13 +466,17 @@ impl VaApiH264Decoder {
             self.prev_poc_lsb = 0;
         }
 
+        let poc = self.compute_poc(&sps, &hdr, is_idr, nal_ref_idc > 0);
+        self.ensure_pipeline(&sps)?;
         let surface_idx = self.next_surface_idx % SURFACE_POOL_SIZE;
         self.next_surface_idx = self.next_surface_idx.wrapping_add(1);
-        let poc = self.compute_poc(&sps, &hdr, is_idr, nal_ref_idc > 0);
 
         let refs_snapshot: Vec<RefSlot> = self.ref_slots.iter().copied().collect();
         let target_surface_id = {
-            let pipe = self.ensure_pipeline(&sps)?;
+            let pipe = self
+                .pipeline
+                .as_ref()
+                .ok_or_else(|| MediaError::CodecError("VA-API pipeline missing".to_owned()))?;
             let sid = pipe.surfaces.ids()[surface_idx];
 
             let mut pic_param = build_pic_param(&sps, &pps, &hdr, sid, poc, nal_ref_idc > 0);
@@ -510,6 +514,34 @@ impl VaApiH264Decoder {
                 ..VaSliceParameterBufferH264::default()
             };
             populate_ref_pic_lists(&refs_snapshot, poc, hdr.slice_type, &mut slice_param);
+            if let Some(ref pwt) = hdr.pred_weight_table {
+                slice_param.luma_log2_weight_denom = pwt.luma_log2_weight_denom;
+                slice_param.chroma_log2_weight_denom = pwt.chroma_log2_weight_denom;
+                if !pwt.l0.is_empty() {
+                    slice_param.luma_weight_l0_flag = 1;
+                    slice_param.chroma_weight_l0_flag = 1;
+                    for (i, rw) in pwt.l0.iter().take(32).enumerate() {
+                        slice_param.luma_weight_l0[i] = rw.luma_weight as i16;
+                        slice_param.luma_offset_l0[i] = rw.luma_offset as i16;
+                        slice_param.chroma_weight_l0[i] =
+                            [rw.chroma_weight[0] as i16, rw.chroma_weight[1] as i16];
+                        slice_param.chroma_offset_l0[i] =
+                            [rw.chroma_offset[0] as i16, rw.chroma_offset[1] as i16];
+                    }
+                }
+                if !pwt.l1.is_empty() {
+                    slice_param.luma_weight_l1_flag = 1;
+                    slice_param.chroma_weight_l1_flag = 1;
+                    for (i, rw) in pwt.l1.iter().take(32).enumerate() {
+                        slice_param.luma_weight_l1[i] = rw.luma_weight as i16;
+                        slice_param.luma_offset_l1[i] = rw.luma_offset as i16;
+                        slice_param.chroma_weight_l1[i] =
+                            [rw.chroma_weight[0] as i16, rw.chroma_weight[1] as i16];
+                        slice_param.chroma_offset_l1[i] =
+                            [rw.chroma_offset[0] as i16, rw.chroma_offset[1] as i16];
+                    }
+                }
+            }
 
             let pic_buf = pipe.context.create_buffer(
                 VA_BUFFER_PICTURE_PARAMETER,
