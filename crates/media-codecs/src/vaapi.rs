@@ -11,6 +11,11 @@ use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
+use std::sync::Mutex;
+
+/// Serializes `vaInitialize`/`vaTerminate` across threads so drivers with global
+/// singleton contexts (e.g. Intel `iHD_drv_video.so` / `igdgmm`) never race on init/teardown.
+static VA_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
 use media_core::{CodecId, FrameInfo, MediaError, Result, TimeBase};
 use media_video::{PixelFormat, VideoFrame};
@@ -290,6 +295,9 @@ impl VaApiDisplay {
     pub fn open(device_path: impl AsRef<Path>) -> Result<Self> {
         let path = device_path.as_ref();
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let _guard = VA_LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: `file` remains owned inside `Self` and alive until after `vaTerminate`.
         let display = unsafe { vaGetDisplayDRM(file.as_raw_fd()) };
         if display.is_null() {
@@ -304,6 +312,7 @@ impl VaApiDisplay {
         // SAFETY: `display` is valid and pointers point to writable stack locals.
         let status = unsafe { vaInitialize(display, &raw mut major, &raw mut minor) };
         if status != VA_STATUS_SUCCESS {
+            let _ = unsafe { vaTerminate(display) };
             return Err(va_err("vaInitialize", status));
         }
 
@@ -504,6 +513,9 @@ impl VaApiDisplay {
 impl Drop for VaApiDisplay {
     fn drop(&mut self) {
         if !self.display.is_null() {
+            let _guard = VA_LIFECYCLE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // SAFETY: `self.display` was initialized successfully and `_drm_file` is still open.
             let _ = unsafe { vaTerminate(self.display) };
             self.display = ptr::null_mut();
