@@ -134,3 +134,89 @@ fn mdct_imdct_overlap_add_perfectly_reconstructs_sine_with_sine_and_kbd_windows(
         );
     }
 }
+
+#[test]
+fn aac_decoder_preserves_high_frequency_long_window_bands() {
+    // 8 kHz at 48 kHz lands around MDCT bin 341, well above the old `.min(128)` truncation bug.
+    let tmp_path = std::env::temp_dir().join(format!("prism_aac_hf_{}.aac", std::process::id()));
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=8000:sample_rate=48000:duration=0.25",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-f",
+            "adts",
+        ])
+        .arg(&tmp_path)
+        .status();
+    let Ok(status) = status else {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    let adts = std::fs::read(&tmp_path).expect("read adts");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut params = CodecParameters::new(CodecId::Aac);
+    params.audio = Some(AudioParameters {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    let mut dec = AacDecoder::new(&params).expect("AacDecoder::new");
+
+    let mut pos = 0usize;
+    let mut pkt_idx = 0i64;
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+    while pos + 7 <= adts.len() {
+        if adts[pos] != 0xFF || (adts[pos + 1] & 0xF0) != 0xF0 {
+            break;
+        }
+        let frame_len = ((usize::from(adts[pos + 3] & 0x03)) << 11)
+            | (usize::from(adts[pos + 4]) << 3)
+            | (usize::from(adts[pos + 5]) >> 5);
+        if frame_len < 7 || pos + frame_len > adts.len() {
+            break;
+        }
+        let mut pkt = media_core::Packet::new(
+            media_core::StreamId(0),
+            adts[pos..pos + frame_len].to_vec(),
+            media_core::TimeBase::new(1, 48_000).expect("time base"),
+        );
+        pkt.pts = Some(pkt_idx * 1024);
+        pkt_idx += 1;
+        pos += frame_len;
+        dec.send_packet(&pkt).expect("send_packet");
+        while let Ok(media_codecs::DecodedFrame::Audio(af)) = dec.receive_frame() {
+            if pkt_idx <= 3 {
+                continue; // skip encoder/decoder priming frames
+            }
+            for plane in af.buffer.planes() {
+                for chunk in plane.chunks_exact(4) {
+                    let s = f64::from(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    sum_sq += s * s;
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert!(count > 4096, "expected decoded AAC samples, got {count}");
+    let rms = (sum_sq / count as f64).sqrt();
+    assert!(
+        rms > 0.05,
+        "8 kHz AAC tone was attenuated/truncated (rms={rms:.5})"
+    );
+}

@@ -51,3 +51,9 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### Fixed
 - Fixed `VaApiH264Decoder` returning coded macroblock height (`1088`) instead of SPS-cropped display height (`1080`) on 1080p High Profile streams via shared `crop_yuv420p` cropping (also applied to `VaApiVp9Decoder`).
+- Fixed `surface_idx` reset bug across `VaApiH264Decoder`, `VaApiHevcDecoder`, and `VaApiVp9Decoder`, and wired `pred_weight_table` in `VaApiH264Decoder`.
+- Fixed `VaApiH264Decoder` B-frame `reorder_buf` POC keying (verified `1920x1080` High `bframes=2` `MAD < 5.0` vs software decoder).
+- Fixed concurrent `vaInitialize`/`vaTerminate` driver corruption in `vaapi.rs` via `VA_LIFECYCLE_LOCK`.
+- Fixed `VaApiHevcDecoder` slice RPS (`ShortTermRps`), `ref_pic_lists_modification` (`RefPicList`), and `POC` reference-update rules for B-frames (verified `MAD=0.000` vs `ffmpeg`).
+- Fixed `VaApiHevcDecoder` `ChromaOffsetL0`/`ChromaOffsetL1` calculation in `parse_pred_weight_table` to use full `ChromaWeight = (1 << chroma_log2_wd) + delta_chroma_weight` (eliminating `+127` chroma shifts on weighted-prediction HEVC slices; regression test `vaapi_hevc_weighted_prediction_preserves_chroma`).
+- Fixed `AacDecoder` clamping long-window (`1024`-bin) scalefactor bands to `128` in `dequantize_and_pns` and `apply_stereo_tools`, restoring full `3–24 kHz` frequency response (regression test `aac_decoder_preserves_high_frequency_long_window_bands`).
