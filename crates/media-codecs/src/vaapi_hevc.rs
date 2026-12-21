@@ -31,9 +31,8 @@ const SURFACE_POOL_SIZE: usize = 16;
 const REORDER_DEPTH: usize = 4;
 
 const VA_PICTURE_HEVC_INVALID: u32 = 0x0000_0001;
-const VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 0x0000_0008;
-const VA_PICTURE_HEVC_RPS_ST_CURR_AFTER: u32 = 0x0000_0010;
-const VA_PICTURE_HEVC_RPS_ST_FOLL: u32 = 0x0000_0020;
+const VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 0x0000_0010;
+const VA_PICTURE_HEVC_RPS_ST_CURR_AFTER: u32 = 0x0000_0020;
 const VA_SLICE_DATA_FLAG_ALL: u32 = 0;
 
 // HEVC NAL unit types (ITU-T H.265 Table 7-1)
@@ -1565,30 +1564,27 @@ impl VaApiHevcDecoder {
                 | (u32::from(sh.is_idr) << 12)
                 | (u32::from(sh.slice_type == 2) << 13);
 
-            // Populate DPB ReferenceFrames[15] and RefPicList0/1
+            // Populate DPB ReferenceFrames[15] and RefPicList0/1 (NumPocTotalCurr <= 8 per VA-API spec).
             let mut ref_l0 = [0xFFu8; 15];
             let mut ref_l1 = [0xFFu8; 15];
-            let mut l0_cnt = 0usize;
-            let mut l1_cnt = 0usize;
+            let mut l0_cands: Vec<(i32, u8)> = Vec::new();
+            let mut l1_cands: Vec<(i32, u8)> = Vec::new();
+            let mut active_curr = 0usize;
             for (idx, slot) in dpb_snapshot.iter().take(15).enumerate() {
                 let mut flags = 0u32;
-                match slot.poc.cmp(&poc) {
-                    std::cmp::Ordering::Less => {
-                        flags |= VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
-                        if l0_cnt < 15 {
-                            ref_l0[l0_cnt] = idx as u8;
-                            l0_cnt += 1;
+                if active_curr < 8 && sh.slice_type != 2 {
+                    match slot.poc.cmp(&poc) {
+                        std::cmp::Ordering::Less => {
+                            flags |= VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
+                            l0_cands.push((poc - slot.poc, idx as u8));
+                            active_curr += 1;
                         }
-                    }
-                    std::cmp::Ordering::Greater => {
-                        flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
-                        if l1_cnt < 15 {
-                            ref_l1[l1_cnt] = idx as u8;
-                            l1_cnt += 1;
+                        std::cmp::Ordering::Greater => {
+                            flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
+                            l1_cands.push((slot.poc - poc, idx as u8));
+                            active_curr += 1;
                         }
-                    }
-                    std::cmp::Ordering::Equal => {
-                        flags |= VA_PICTURE_HEVC_RPS_ST_FOLL;
+                        std::cmp::Ordering::Equal => {}
                     }
                 }
                 pic.reference_frames[idx] = VaPictureHevc {
@@ -1598,9 +1594,22 @@ impl VaApiHevcDecoder {
                     va_reserved: [0; 4],
                 };
             }
-            if sh.slice_type == 2 {
-                ref_l0 = [0xFF; 15];
-                ref_l1 = [0xFF; 15];
+            // Closest past references first in L0, then closest future
+            l0_cands.sort_by_key(|&(dist, _)| dist);
+            l1_cands.sort_by_key(|&(dist, _)| dist);
+            if sh.slice_type != 2 {
+                for (l0_pos, &(_, idx)) in
+                    l0_cands.iter().chain(l1_cands.iter()).take(15).enumerate()
+                {
+                    ref_l0[l0_pos] = idx;
+                }
+                if sh.slice_type == 0 {
+                    for (l1_pos, &(_, idx)) in
+                        l1_cands.iter().chain(l0_cands.iter()).take(15).enumerate()
+                    {
+                        ref_l1[l1_pos] = idx;
+                    }
+                }
             }
 
             let slice = VaSliceParameterBufferHevc {
