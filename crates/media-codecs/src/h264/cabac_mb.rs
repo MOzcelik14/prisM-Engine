@@ -2205,11 +2205,10 @@ fn decode_cabac_inter_residual(
     let (cbp_luma, cbp_chroma) = decode_cbp(cabac, st, mb_x, mb_y)?;
     st.cbp_luma[mb_idx] = cbp_luma;
     st.cbp_chroma[mb_idx] = cbp_chroma;
-    let use_8x8 = if st.transform_8x8_mode_flag && cbp_luma != 0 && allow_8x8_dct {
-        decode_transform_size_8x8_flag(cabac, st, mb_x, mb_y)?
-    } else {
-        false
-    };
+    let use_8x8 = st.transform_8x8_mode_flag
+        && cbp_luma != 0
+        && allow_8x8_dct
+        && decode_transform_size_8x8_flag(cabac, st, mb_x, mb_y)?;
     st.is_8x8_dct[mb_idx] = use_8x8;
 
     if cbp_luma != 0 || cbp_chroma != 0 {
