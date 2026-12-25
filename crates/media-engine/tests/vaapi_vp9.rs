@@ -147,6 +147,12 @@ fn vaapi_open_path_prefer_hw_decodes_vp9_720p_and_odd_dims() {
                 Ok(DecodedFrame::Video(vf)) => {
                     assert_eq!(vf.width, exp_w, "width mismatch for {size}");
                     assert_eq!(vf.height, exp_h, "height mismatch for {size}");
+                    let y = vf.buffer.plane(0).expect("y").data();
+                    let y_nz = y.iter().filter(|&&b| b != 0).count();
+                    assert!(
+                        y_nz > (exp_w as usize * exp_h as usize) / 2,
+                        "VP9 {size} frame {decoded_count} mostly zero"
+                    );
                     decoded_count += 1;
                 }
                 Ok(_) => {}

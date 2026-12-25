@@ -1,7 +1,7 @@
 //! Pure-Rust H.264/AVC Baseline [`Encoder`] implementation.
 //!
 //! Produces AVCC (`avcC`) extradata and length-prefixed AVCC packets compatible with
-//! [`crate::h264::H264Decoder`], [`media_container::Mp4Muxer`], and standard players.
+//! [`crate::h264::H264Decoder`], `media_container::Mp4Muxer`, and standard players.
 
 use std::collections::VecDeque;
 

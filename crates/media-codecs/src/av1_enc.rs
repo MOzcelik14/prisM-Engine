@@ -1,7 +1,7 @@
 //! Pure-Rust AV1 video [`Encoder`] backed by `rav1e`.
 //!
 //! Produces raw AV1 OBU frame packets and `av1C` `CodecPrivate` extradata
-//! compatible with [`crate::Av1Decoder`], [`media_container::WebmMuxer`], and
+//! compatible with [`crate::Av1Decoder`], `media_container::WebmMuxer`, and
 //! standard WebM/Matroska/ISOBMFF players.
 
 use std::collections::VecDeque;

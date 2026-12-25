@@ -2,7 +2,7 @@
 //!
 //! Produces ISO/IEC 14496-3 `AudioSpecificConfig` extradata and raw data blocks
 //! (`SCE` / `CPE`) compatible with [`crate::aac::AacDecoder`],
-//! [`media_container::Mp4Muxer`], and standard players.
+//! `media_container::Mp4Muxer`, and standard players.
 
 use std::collections::VecDeque;
 

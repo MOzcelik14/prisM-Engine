@@ -2,7 +2,7 @@
 //!
 //! Encodes incoming PCM [`AudioFrame`]s in 20 ms (`960` samples/channel at `48 kHz`)
 //! Opus frames and builds RFC 7845 `OpusHead` `CodecPrivate` metadata compatible with
-//! [`crate::OpusDecoder`] and [`media_container::WebmMuxer`].
+//! [`crate::OpusDecoder`] and `media_container::WebmMuxer`.
 
 use std::collections::VecDeque;
 
