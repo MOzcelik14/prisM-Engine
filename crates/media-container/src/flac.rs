@@ -214,7 +214,10 @@ fn index_flac_frames(buf: &[u8], default_sr: u32) -> Vec<(u64, usize, usize)> {
             if let Some((hdr_len, block_size)) =
                 parse_valid_flac_frame_header(&buf[i..], default_sr)
             {
-                if starts.is_empty() || crc16_flac(&buf[starts.last().unwrap().0..i]) == 0 {
+                if starts
+                    .last()
+                    .is_none_or(|&(s, _)| crc16_flac(&buf[s..i]) == 0)
+                {
                     starts.push((i, pts_acc));
                     pts_acc += block_size as u64;
                     i += hdr_len;

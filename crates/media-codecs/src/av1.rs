@@ -73,7 +73,7 @@ impl Av1Decoder {
             .as_ref()
             .and_then(|v| v.frame_rate)
             .and_then(|r| TimeBase::new(r.den, r.num).ok())
-            .unwrap_or_else(|| TimeBase::new(1, 90_000).unwrap());
+            .unwrap_or(TimeBase::MPEG_TS);
 
         Ok(Self {
             ctx,
