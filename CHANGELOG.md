@@ -7,6 +7,18 @@ and this project uses **CalVer** (`YYYY.MM.MICRO`) with [Conventional Commits](h
 
 ## [Unreleased]
 
+## [2027.1.0] - 2027-01-01
+
+### Added
+- Linux VA-API zero-copy DRM PRIME DMA-BUF export (`vaExportSurfaceHandle` / `DRM_PRIME_2`) in `media-codecs` (`DmaBufExport`, `DmaBufLayer`, `DmaBufObject`, `DmaBufPlane`, `VaApiDisplay::export_surface_dmabuf`, `VaApiContext::export_surface_dmabuf`) with RAII `OwnedFd` management and live-GPU test (`vaapi_export_surface_dmabuf_separate_and_composed_layers`).
+- Cross-platform GitHub Actions CI matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`) in `.github/workflows/ci.yml`, plus Linux `--features vaapi` clippy and `RUSTDOCFLAGS="-D warnings" cargo doc` checks.
+- Deterministic zero-dependency adversarial fuzz-style resilience test suite (`crates/media-engine/tests/fuzz_resilience.rs`) covering container demuxers (`MP4`/`MKV`/`FLAC`/`Ogg`/`WAV`) and built-in decoders (`H.264`, `AAC`, `AV1`).
+
+### Fixed
+- Fixed Rust 1.101 clippy errors (`ifs_as_logical_ops` in `vaapi_hevc.rs` and `cabac_mb.rs`; `needless_range_loop` in `vaapi_vp9.rs`) and removed unused `workspace.package.description` manifest field in `Cargo.toml`.
+- Fixed broken intra-doc links in `media-codecs` (`aac/encoder.rs`, `av1_enc.rs`, `h264/encoder.rs`, `opus_enc.rs`).
+- Removed remaining non-test `.unwrap()` calls in `av1.rs` (`TimeBase::MPEG_TS`) and `flac.rs` (`last().is_none_or(...)`).
+
 ## [2026.12.0] - 2026-12-21
 
 ### Added

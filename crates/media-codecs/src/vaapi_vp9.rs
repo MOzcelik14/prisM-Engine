@@ -918,9 +918,9 @@ impl VaApiVp9Decoder {
             (surface_id, vf)
         };
 
-        for bit in 0..8usize {
+        for (bit, slot) in self.ref_surfaces.iter_mut().enumerate() {
             if (hdr.refresh_frame_flags & (1u8 << bit)) != 0 {
-                self.ref_surfaces[bit] = surface_id;
+                *slot = surface_id;
             }
         }
         if let Some(vf) = maybe_vf {

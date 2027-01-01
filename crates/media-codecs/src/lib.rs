@@ -51,6 +51,8 @@ pub use registry::{
     CodecCapabilities, CodecDescriptor, CodecRegistry, DecoderFactory, EncoderFactory,
 };
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub use vaapi::{DmaBufExport, DmaBufLayer, DmaBufObject, DmaBufPlane};
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub use vaapi_h264::{VaApiH264Decoder, register_vaapi_decoders};
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub use vaapi_h264_enc::{VaApiH264Encoder, VaApiH264EncoderConfig};

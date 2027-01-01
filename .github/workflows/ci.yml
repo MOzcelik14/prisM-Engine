@@ -17,8 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Prepared for future expansion to windows-latest and macos-latest.
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - name: Checkout repository
@@ -41,6 +40,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
@@ -54,6 +54,7 @@ jobs:
           cargo clippy -p media-codecs -p media-engine --features vaapi --all-targets -- -D warnings
 
       - name: Check rustdoc
+        if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --document-private-items
@@ -68,4 +69,5 @@ jobs:
         run: cargo test --doc --workspace
 
       - name: Run release benchmark smoke check
+        if: runner.os == 'Linux'
         run: cargo bench -p media-engine

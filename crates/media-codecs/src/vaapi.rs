@@ -8,7 +8,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::ptr;
 use std::sync::Mutex;
@@ -40,6 +40,18 @@ pub const VA_PROGRESSIVE: c_int = 0x1;
 
 /// `VA_FOURCC_NV12` pixel format identifier.
 pub const VA_FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
+
+/// `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2` memory type for `vaExportSurfaceHandle`.
+pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
+
+/// Export surface to be read by an external API (`VA_EXPORT_SURFACE_READ_ONLY`).
+pub const VA_EXPORT_SURFACE_READ_ONLY: u32 = 0x0001;
+
+/// Export surface with separate layers per plane (`VA_EXPORT_SURFACE_SEPARATE_LAYERS`).
+pub const VA_EXPORT_SURFACE_SEPARATE_LAYERS: u32 = 0x0004;
+
+/// Export surface with composed layers (`VA_EXPORT_SURFACE_COMPOSED_LAYERS`).
+pub const VA_EXPORT_SURFACE_COMPOSED_LAYERS: u32 = 0x0008;
 
 /// `VABufferType` constants used for hardware picture submission.
 pub const VA_BUFFER_PICTURE_PARAMETER: c_int = 0;
@@ -117,6 +129,106 @@ struct VaImage {
     entry_bytes: i32,
     component_order: [i8; 4],
     va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VaDrmPrimeObject {
+    fd: c_int,
+    size: u32,
+    drm_format_modifier: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VaDrmPrimeLayer {
+    drm_format: u32,
+    num_planes: u32,
+    object_index: [u32; 4],
+    offset: [u32; 4],
+    pitch: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VaDrmPrimeSurfaceDescriptor {
+    fourcc: u32,
+    width: u32,
+    height: u32,
+    num_objects: u32,
+    objects: [VaDrmPrimeObject; 4],
+    num_layers: u32,
+    layers: [VaDrmPrimeLayer; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VaDrmPrimeObject>() == 16);
+    assert!(std::mem::size_of::<VaDrmPrimeLayer>() == 56);
+    assert!(std::mem::size_of::<VaDrmPrimeSurfaceDescriptor>() == 312);
+};
+
+/// Backing DRM PRIME object returned by [`VaApiDisplay::export_surface_dmabuf`].
+///
+/// Owns the exported DMA-BUF file descriptor via [`OwnedFd`] so it is closed automatically on drop.
+pub struct DmaBufObject {
+    /// Owned DRM PRIME file descriptor for this buffer object.
+    pub fd: OwnedFd,
+    /// Total byte size of the DRM buffer object.
+    pub size: u32,
+    /// Vendor-specific DRM format modifier (e.g. tiling/compression layout).
+    pub drm_format_modifier: u64,
+}
+
+impl std::fmt::Debug for DmaBufObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmaBufObject")
+            .field("fd", &self.fd.as_raw_fd())
+            .field("size", &self.size)
+            .field("drm_format_modifier", &self.drm_format_modifier)
+            .finish()
+    }
+}
+
+/// Plane layout inside an exported [`DmaBufLayer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaBufPlane {
+    /// Index into [`DmaBufExport::objects`] containing this plane's data.
+    pub object_index: usize,
+    /// Byte offset of this plane within the referenced DRM object.
+    pub offset: u32,
+    /// Row stride (pitch) in bytes for this plane.
+    pub pitch: u32,
+}
+
+/// Layer descriptor inside an exported [`DmaBufExport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmaBufLayer {
+    /// DRM fourcc format of this layer (e.g. `DRM_FORMAT_R8`, `DRM_FORMAT_GR88`, `DRM_FORMAT_NV12`).
+    pub drm_format: u32,
+    /// Plane descriptors belonging to this layer.
+    pub planes: Vec<DmaBufPlane>,
+}
+
+/// Zero-copy DRM PRIME DMA-BUF representation of a VA-API surface.
+#[derive(Debug)]
+pub struct DmaBufExport {
+    /// Pixel format fourcc of the whole surface (e.g. [`VA_FOURCC_NV12`]).
+    pub fourcc: u32,
+    /// Surface width in pixels.
+    pub width: u32,
+    /// Surface height in pixels.
+    pub height: u32,
+    /// Owned DRM buffer objects backing this surface.
+    pub objects: Vec<DmaBufObject>,
+    /// Exported plane/layer descriptors referencing [`Self::objects`].
+    pub layers: Vec<DmaBufLayer>,
+}
+
+impl DmaBufExport {
+    /// Returns the raw file descriptor for object `index`, if present.
+    pub fn object_raw_fd(&self, index: usize) -> Option<i32> {
+        self.objects.get(index).map(|obj| obj.fd.as_raw_fd())
+    }
 }
 
 /// `VA_RT_FORMAT_YUV420` (8-bit 4:2:0 planar / NV12).
@@ -250,6 +362,13 @@ unsafe extern "C" {
     fn vaDestroyImage(dpy: VaDisplay, image: VaImageId) -> VaStatus;
     fn vaMapBuffer(dpy: VaDisplay, buf_id: VaBufferId, pbuf: *mut *mut c_void) -> VaStatus;
     fn vaUnmapBuffer(dpy: VaDisplay, buf_id: VaBufferId) -> VaStatus;
+    fn vaExportSurfaceHandle(
+        dpy: VaDisplay,
+        surface_id: VaSurfaceId,
+        mem_type: u32,
+        flags: u32,
+        descriptor: *mut c_void,
+    ) -> VaStatus;
 }
 
 fn va_err(op: &str, status: VaStatus) -> MediaError {
@@ -506,6 +625,126 @@ impl VaApiDisplay {
         Ok(VaApiSurfaces {
             display: self,
             surfaces,
+        })
+    }
+
+    /// Synchronizes `surface_id` and exports it as a zero-copy DRM PRIME DMA-BUF handle.
+    ///
+    /// Pass `separate_layers = true` to export one layer per plane (e.g. `R8` + `GR88` for NV12),
+    /// or `false` for a single composed layer.
+    pub fn export_surface_dmabuf(
+        &self,
+        surface_id: u32,
+        separate_layers: bool,
+    ) -> Result<DmaBufExport> {
+        // SAFETY: `self.display` is valid and `surface_id` belongs to it.
+        // Per `va.h`, `vaSyncSurface` must complete before external API reads.
+        let sync_status = unsafe { vaSyncSurface(self.display, surface_id) };
+        if sync_status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaSyncSurface", sync_status));
+        }
+
+        let flags = VA_EXPORT_SURFACE_READ_ONLY
+            | if separate_layers {
+                VA_EXPORT_SURFACE_SEPARATE_LAYERS
+            } else {
+                VA_EXPORT_SURFACE_COMPOSED_LAYERS
+            };
+
+        let mut desc = VaDrmPrimeSurfaceDescriptor::default();
+        for obj in &mut desc.objects {
+            obj.fd = -1;
+        }
+
+        // SAFETY: `desc` matches libva `VADRMPRIMESurfaceDescriptor` ABI and is writable.
+        let status = unsafe {
+            vaExportSurfaceHandle(
+                self.display,
+                surface_id,
+                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                flags,
+                (&raw mut desc).cast::<c_void>(),
+            )
+        };
+        if status != VA_STATUS_SUCCESS {
+            return Err(va_err("vaExportSurfaceHandle", status));
+        }
+
+        // Immediately wrap every valid returned FD in `OwnedFd` so error paths cannot leak FDs.
+        let mut owned_fds: Vec<Option<OwnedFd>> = desc
+            .objects
+            .iter()
+            .map(|obj| {
+                if obj.fd >= 0 {
+                    // SAFETY: `vaExportSurfaceHandle` transfers FD ownership to the caller.
+                    Some(unsafe { OwnedFd::from_raw_fd(obj.fd) })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let num_objects = desc.num_objects as usize;
+        let num_layers = desc.num_layers as usize;
+        if num_objects == 0 || num_objects > 4 {
+            return Err(MediaError::CodecError(format!(
+                "vaExportSurfaceHandle returned invalid num_objects={num_objects}"
+            )));
+        }
+        if num_layers == 0 || num_layers > 4 {
+            return Err(MediaError::CodecError(format!(
+                "vaExportSurfaceHandle returned invalid num_layers={num_layers}"
+            )));
+        }
+
+        let mut objects = Vec::with_capacity(num_objects);
+        for (idx, raw_obj) in desc.objects.iter().take(num_objects).enumerate() {
+            let Some(fd) = owned_fds[idx].take() else {
+                return Err(MediaError::CodecError(format!(
+                    "vaExportSurfaceHandle returned negative fd for object {idx}"
+                )));
+            };
+            objects.push(DmaBufObject {
+                fd,
+                size: raw_obj.size,
+                drm_format_modifier: raw_obj.drm_format_modifier,
+            });
+        }
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for raw_layer in desc.layers.iter().take(num_layers) {
+            let num_planes = raw_layer.num_planes as usize;
+            if num_planes > 4 {
+                return Err(MediaError::CodecError(format!(
+                    "vaExportSurfaceHandle returned invalid num_planes={num_planes}"
+                )));
+            }
+            let mut planes = Vec::with_capacity(num_planes);
+            for plane_idx in 0..num_planes {
+                let object_index = raw_layer.object_index[plane_idx] as usize;
+                if object_index >= num_objects {
+                    return Err(MediaError::CodecError(format!(
+                        "vaExportSurfaceHandle plane object_index={object_index} out of bounds ({num_objects})"
+                    )));
+                }
+                planes.push(DmaBufPlane {
+                    object_index,
+                    offset: raw_layer.offset[plane_idx],
+                    pitch: raw_layer.pitch[plane_idx],
+                });
+            }
+            layers.push(DmaBufLayer {
+                drm_format: raw_layer.drm_format,
+                planes,
+            });
+        }
+
+        Ok(DmaBufExport {
+            fourcc: desc.fourcc,
+            width: desc.width,
+            height: desc.height,
+            objects,
+            layers,
         })
     }
 }
@@ -765,6 +1004,16 @@ impl<'a> VaApiContext<'a> {
             display: self.display,
             image,
         })
+    }
+
+    /// Synchronizes `surface_id` and exports it as a zero-copy DRM PRIME DMA-BUF handle.
+    pub fn export_surface_dmabuf(
+        &self,
+        surface_id: u32,
+        separate_layers: bool,
+    ) -> Result<DmaBufExport> {
+        self.display
+            .export_surface_dmabuf(surface_id, separate_layers)
     }
 }
 
@@ -1026,5 +1275,36 @@ mod tests {
         let vf = img.read_yuv420p(tb).expect("read_yuv420p");
         assert_eq!(vf.format, PixelFormat::Yuv420p);
         assert_eq!((vf.width, vf.height), (128, 128));
+    }
+
+    #[test]
+    fn vaapi_export_surface_dmabuf_separate_and_composed_layers() {
+        let Ok(dpy) = VaApiDisplay::open_default() else {
+            // Skip gracefully on headless runners without accessible DRM render nodes.
+            return;
+        };
+        let surfaces = dpy.create_surfaces(320, 240, 1).expect("create surface");
+        let sid = surfaces.ids()[0];
+
+        let sep = dpy
+            .export_surface_dmabuf(sid, true)
+            .expect("export separate layers");
+        assert_eq!(sep.width, 320);
+        assert_eq!(sep.height, 240);
+        assert!(!sep.objects.is_empty());
+        assert!(sep.object_raw_fd(0).is_some_and(|fd| fd >= 0));
+        assert!(sep.objects[0].size > 0);
+        assert_eq!(sep.layers.len(), 2, "expected R8 + GR88 separate layers");
+        for layer in &sep.layers {
+            assert_ne!(layer.planes.len(), 0);
+            assert!(layer.planes[0].pitch > 0);
+        }
+
+        let comp = dpy
+            .export_surface_dmabuf(sid, false)
+            .expect("export composed layer");
+        assert_eq!(comp.layers.len(), 1, "expected single composed NV12 layer");
+        assert!(comp.layers[0].planes.len() >= 2);
+        assert!(comp.object_raw_fd(0).is_some_and(|fd| fd >= 0));
     }
 }

@@ -459,11 +459,7 @@ fn parse_short_term_rps(
     st_rps_idx: usize,
     prev_list: &[ShortTermRps],
 ) -> Result<ShortTermRps> {
-    let inter_flag = if st_rps_idx != 0 {
-        br.read_bit()? != 0
-    } else {
-        false
-    };
+    let inter_flag = st_rps_idx != 0 && br.read_bit()? != 0;
     if inter_flag {
         let delta_idx_minus1 = if st_rps_idx == prev_list.len() {
             br.read_ue()? as usize
@@ -589,11 +585,7 @@ fn parse_hevc_sps(nal_body: &[u8]) -> Result<HevcSps> {
     skip_profile_tier_level(&mut br, max_sub_layers_minus1)?;
     let sps_id = br.read_ue()? as u8;
     let chroma_format_idc = br.read_ue()? as u8;
-    let separate_colour_plane_flag = if chroma_format_idc == 3 {
-        br.read_bit()? != 0
-    } else {
-        false
-    };
+    let separate_colour_plane_flag = chroma_format_idc == 3 && br.read_bit()? != 0;
     let pic_width = br.read_ue()? as u16;
     let pic_height = br.read_ue()? as u16;
     let conformance_window_flag = br.read_bit()? != 0;
