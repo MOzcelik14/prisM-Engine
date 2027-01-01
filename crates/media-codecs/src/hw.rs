@@ -104,9 +104,13 @@ pub fn parse_vainfo_output(text: &str) -> (Option<String>, Vec<CodecId>, Vec<Cod
 /// Enumerates Linux DRM render nodes (`/dev/dri/renderD128..135`) and queries
 /// `vainfo` when installed to report accurate per-device decode/encode codecs.
 pub fn probe_vaapi_devices() -> Vec<VaApiDeviceInfo> {
-    let mut devices = Vec::new();
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
     #[cfg(target_os = "linux")]
     {
+        let mut devices = Vec::new();
         for n in 128_u16..136 {
             let device_path = format!("/dev/dri/renderD{n}");
             if !std::path::Path::new(&device_path).exists() {
@@ -135,8 +139,8 @@ pub fn probe_vaapi_devices() -> Vec<VaApiDeviceInfo> {
                 encode_codecs,
             });
         }
+        devices
     }
-    devices
 }
 
 /// Probes the current host OS/devices for likely available hardware video acceleration backends.

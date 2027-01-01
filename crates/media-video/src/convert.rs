@@ -163,16 +163,18 @@ fn convert_rows(
         let v_row = &v_data[c_row * v_stride..];
         let dst_row = &mut dst_data[local_row * dst_stride..local_row * dst_stride + width * 4];
 
-        let mut start_pair = 0_usize;
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") && pairs >= 4 {
+        let start_pair = if std::arch::is_x86_feature_detected!("avx2") && pairs >= 4 {
             // SAFETY: AVX2 availability verified via `is_x86_feature_detected!("avx2")`.
             #[allow(unsafe_code)]
             {
-                start_pair =
-                    unsafe { convert_row_avx2(y_row, u_row, v_row, dst_row, pairs, coeffs) };
+                unsafe { convert_row_avx2(y_row, u_row, v_row, dst_row, pairs, coeffs) }
             }
-        }
+        } else {
+            0_usize
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let start_pair = 0_usize;
 
         // Process 2 luma pixels per shared chroma sample to halve chroma loads and matrix multiplies.
         for pair in start_pair..pairs {
